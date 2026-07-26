@@ -672,7 +672,7 @@ for _, vv in pairs(framefish:GetChildren()) do
                 local isCa = true;
                 for _,kkk in pairs(kk:GetChildren()) do
                     if(kkk.name == "_quad_padding") then
-                        isca = false
+                        isCa = false
                         break
                     end
                 end
@@ -776,6 +776,7 @@ local function openShop()
 
     local attempts = 0
     while (hrp.Position - SHOP_POS).Magnitude > 3 and attempts < 6 do
+        if not humanoid or humanoid.Health <= 0 then break end
         smartMoveTo(SHOP_POS)
         task.wait(0.3)
         attempts += 1
@@ -784,6 +785,7 @@ local function openShop()
     if (hrp.Position - SHOP_POS).Magnitude > 8 then
         StatusLabel.Text = "Status: Can't reach shop, retry later..."
         selling = false
+        task.wait(2)
         return
     end
 
@@ -796,7 +798,7 @@ local function openShop()
     local sellStart = tick()
     local SELL_TIMEOUT = 20
 
-    while #numberoffish:GetChildren() >= 2 do
+    while numberoffish and #numberoffish:GetChildren() >= 2 do
     if tick() - sellStart >= SELL_TIMEOUT then
         StatusLabel.Text = "Status: Sell timeout!"
         break
