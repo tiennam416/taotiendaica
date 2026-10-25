@@ -1,0 +1,155 @@
+-- Services
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local vim = game:GetService("VirtualInputManager")
+
+-- Remote
+local rebirthRemote = ReplicatedStorage:WaitForChild("rEvents"):WaitForChild("rebirthRemote")
+
+-- ===== TẠO MENU =====
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "AutoMenu"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = PlayerGui
+
+local Frame = Instance.new("Frame")
+Frame.Size = UDim2.new(0, 220, 0, 140)
+Frame.Position = UDim2.new(0, 20, 0.5, -70)
+Frame.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+Frame.BorderSizePixel = 0
+Frame.Active = true
+Frame.Draggable = true
+Frame.Parent = ScreenGui
+
+local UICorner = Instance.new("UICorner")
+UICorner.CornerRadius = UDim.new(0, 10)
+UICorner.Parent = Frame
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, 0, 0, 30)
+Title.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+Title.Text = "Auto Menu"
+Title.TextColor3 = Color3.fromRGB(255, 255, 255)
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 16
+Title.Parent = Frame
+
+local TitleCorner = Instance.new("UICorner")
+TitleCorner.CornerRadius = UDim.new(0, 10)
+TitleCorner.Parent = Title
+
+-- Nút 1: Auto Rebirth
+local AutoRebirthBtn = Instance.new("TextButton")
+AutoRebirthBtn.Size = UDim2.new(0.9, 0, 0, 40)
+AutoRebirthBtn.Position = UDim2.new(0.05, 0, 0, 45)
+AutoRebirthBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+AutoRebirthBtn.Text = "Auto Rebirth: OFF"
+AutoRebirthBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+AutoRebirthBtn.Font = Enum.Font.GothamBold
+AutoRebirthBtn.TextSize = 14
+AutoRebirthBtn.Parent = Frame
+
+local BtnCorner1 = Instance.new("UICorner")
+BtnCorner1.CornerRadius = UDim.new(0, 8)
+BtnCorner1.Parent = AutoRebirthBtn
+
+-- Nút 2: Auto Click
+local AutoClickBtn = Instance.new("TextButton")
+AutoClickBtn.Size = UDim2.new(0.9, 0, 0, 40)
+AutoClickBtn.Position = UDim2.new(0.05, 0, 0, 95)
+AutoClickBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+AutoClickBtn.Text = "Auto Click: OFF"
+AutoClickBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+AutoClickBtn.Font = Enum.Font.GothamBold
+AutoClickBtn.TextSize = 14
+AutoClickBtn.Parent = Frame
+
+local BtnCorner2 = Instance.new("UICorner")
+BtnCorner2.CornerRadius = UDim.new(0, 8)
+BtnCorner2.Parent = AutoClickBtn
+
+-- ===== LOGIC =====
+local autoRebirth = false
+local autoClick = false
+
+-- Hàm lấy số từ text kiểu "384.2K/140K"
+local function parseNumber(str)
+    if not str then return 0 end
+    str = string.upper(str)
+    local num = tonumber(str:match("[%d%.]+")) or 0
+    if str:find("K") then
+        num = num * 1000
+    elseif str:find("M") then
+        num = num * 1000000
+    elseif str:find("B") then
+        num = num * 1000000000
+    end
+    return num
+end
+
+-- Auto Rebirth
+AutoRebirthBtn.MouseButton1Click:Connect(function()
+    autoRebirth = not autoRebirth
+    if autoRebirth then
+        AutoRebirthBtn.Text = "Auto Rebirth: ON"
+        AutoRebirthBtn.BackgroundColor3 = Color3.fromRGB(50, 180, 50)
+    else
+        AutoRebirthBtn.Text = "Auto Rebirth: OFF"
+        AutoRebirthBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+    end
+end)
+
+-- Auto Click
+AutoClickBtn.MouseButton1Click:Connect(function()
+    autoClick = not autoClick
+    if autoClick then
+        AutoClickBtn.Text = "Auto Click: ON"
+        AutoClickBtn.BackgroundColor3 = Color3.fromRGB(50, 180, 50)
+    else
+        AutoClickBtn.Text = "Auto Click: OFF"
+        AutoClickBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+    end
+end)
+
+-- Loop Auto Rebirth
+task.spawn(function()
+    while true do
+        if autoRebirth then
+            local success, amountText = pcall(function()
+                return PlayerGui.gameGui.rebirthNewMenu.Content.TopBG.AmountText.Text
+            end)
+            
+            if success and amountText then
+                local current, required = amountText:match("(.+)/(.+)")
+                if current and required then
+                    local cur = parseNumber(current)
+                    local req = parseNumber(required)
+                    
+                    if cur >= req then
+                        rebirthRemote:InvokeServer("rebirthRequest")
+                        task.wait(0.5) -- chờ một chút sau khi rebirth
+                    end
+                end
+            end
+        end
+        task.wait(0.3)
+    end
+end)
+
+-- Loop Auto Click (click giữa màn hình)
+task.spawn(function()
+    while true do
+        if autoClick then
+            vim:SendMouseButtonEvent(0, 0, 0, true, game, 0)
+    		task.wait(0.08)
+    		vim:SendMouseButtonEvent(0, 0, 0, false, game, 0)
+        end
+        task.wait(0.2)
+    end
+end)
+
+print("Auto Menu đã load!")
