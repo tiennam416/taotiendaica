@@ -1,159 +1,105 @@
-local Players = game:GetService("Players")
-local GuiService = game:GetService("GuiService")
-local TweenService = game:GetService("TweenService")
-local vim = game:GetService("VirtualInputManager")
-local PathfindingService = game:GetService("PathfindingService")
-local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
-local VirtualUser = game:GetService("VirtualUser")
-
+local Players, GuiService, vim = game:GetService("Players"), game:GetService("GuiService"), game:GetService("VirtualInputManager")
 local player = Players.LocalPlayer
 local PlayerGui = player:WaitForChild("PlayerGui")
-local gui = PlayerGui:WaitForChild("Hud", 10)
+local hud = PlayerGui:WaitForChild("Hud", 10)
 
-local TARGET_POS = Vector3.new(292, 3, 110)
-local WALK_POS = Vector3.new(292, 3, 123)
+local TARGET_POS, WALK_POS = Vector3.new(292, 3, 110), Vector3.new(292, 3, 123)
+local isRunning, isLoopEnabled, loopDelay, promptRetryInterval, promptTimeout, runToken = false, true, 0.4, 0.7, 30, 0
 
-local isRunning = false
-local isLoopEnabled = true -- bật sẵn lặp; bấm nút Loop để đổi
-local loopDelay = 0.4     -- thời gian nghỉ giữa các vòng (giây)
-local runToken = 0
-
-local function clickScale(px, py)
-	local viewport = workspace.CurrentCamera.ViewportSize
-	local x = viewport.X * (px / 1920)
-	local y = viewport.Y * (py / 1080)
+local function mouseClick(x, y, hold)
 	vim:SendMouseButtonEvent(x, y, 0, true, game, 0)
-	task.wait(0.08)
+	task.wait(hold or 0.05)
 	vim:SendMouseButtonEvent(x, y, 0, false, game, 0)
 end
 
-local function clickGui(uiPath)
-	if uiPath and uiPath:IsA("GuiObject") then
-		local insetX, insetY = 0, 0
-		pcall(function()
-			local inset = GuiService:GetGuiInset()
-			insetX, insetY = inset.X, inset.Y
-		end)
+local function clickScale(px, py)
+	local vp = workspace.CurrentCamera.ViewportSize
+	mouseClick(vp.X * (px / 1920), vp.Y * (py / 1080), 0.08)
+end
 
-		local topLeft = uiPath.AbsolutePosition
-		local size = uiPath.AbsoluteSize
-
-		if topLeft and size then
-			local centerX = topLeft.X + (size.X / 2) + insetX
-			local centerY = topLeft.Y + (size.Y / 2) + insetY
-
-			vim:SendMouseButtonEvent(centerX, centerY, 0, true, game, 0)
-			task.wait(0.05)
-			vim:SendMouseButtonEvent(centerX, centerY, 0, false, game, 0)
-
-			print("Đã click tự động vào [" .. uiPath.Name .. "] tại tọa độ:", centerX, centerY)
-		else
-			warn("Không thể lấy tọa độ Absolute của UI này. Hãy chắc chắn game đang CHẠY (Play Mode)!")
-		end
+local function clickGui(ui)
+	if not (ui and ui:IsA("GuiObject")) then return warn("Đối tượng truyền vào không phải là một UI hợp lệ (GuiObject)!") end
+	local inset = Vector2.zero
+	pcall(function() inset = GuiService:GetGuiInset() end)
+	local pos, size = ui.AbsolutePosition, ui.AbsoluteSize
+	if pos and size then
+		local cx, cy = pos.X + size.X / 2 + inset.X, pos.Y + size.Y / 2 + inset.Y
+		mouseClick(cx, cy, 0.05)
+		print("Đã click tự động vào [" .. ui.Name .. "] tại tọa độ:", cx, cy)
 	else
-		warn("Đối tượng truyền vào không phải là một UI hợp lệ (GuiObject)!")
+		warn("Không thể lấy tọa độ Absolute của UI này. Hãy chắc chắn game đang CHẠY (Play Mode)!")
 	end
 end
 
-local function touchNearestTouchInterest(maxDistance)
-	local character = player.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart")
-	if not root then
-		warn("Không tìm thấy HumanoidRootPart")
-		return
-	end
+local function getFightGui(): GuiObject?
+	local h = hud or PlayerGui:FindFirstChild("Hud")
+	local fight = h and h:FindFirstChild("Root") and h.Root:FindFirstChild("Fight")
+	return (fight and fight:IsA("GuiObject") and fight.Visible) and fight or nil
+end
 
-	local nearestPart = nil
-	local nearestDist = maxDistance or math.huge
+local function getRoot(): BasePart?
+	local char = player.Character
+	return char and char:FindFirstChild("HumanoidRootPart") :: BasePart?
+end
 
-	for _, desc in ipairs(workspace:GetDescendants()) do
-		if desc:IsA("TouchTransmitter") and desc.Parent and desc.Parent:IsA("BasePart") then
-			local dist = (desc.Parent.Position - root.Position).Magnitude
-			if dist < nearestDist then
-				nearestDist = dist
-				nearestPart = desc.Parent
-			end
+local function findNearestTowerDesc(predicate: (Instance) -> Vector3?, maxDist: number?): (Instance?, number?)
+	local tower, root = workspace:FindFirstChild("Tower"), getRoot()
+	if not (tower and root) then return nil, nil end
+	local best, bestDist = nil, maxDist or math.huge
+	for _, d in ipairs(tower:GetDescendants()) do
+		local pos = predicate(d)
+		if pos then
+			local dist = (pos - root.Position).Magnitude
+			if dist < bestDist then best, bestDist = d, dist end
 		end
 	end
+	return best, bestDist
+end
 
-	if not nearestPart then
-		warn("Không có TouchInterest nào gần player")
-		return
+local function findNearestTowerTouchInterest(maxDist: number?): (BasePart?, number?)
+	local part, dist = findNearestTowerDesc(function(d)
+		return (d:IsA("TouchTransmitter") and d.Parent and d.Parent:IsA("BasePart")) and d.Parent.Position or nil
+	end, maxDist)
+	return part :: BasePart?, dist
+end
+
+local function findNearestTowerProximityPrompt(maxDist: number?): (ProximityPrompt?, number?)
+	local prompt, dist = findNearestTowerDesc(function(d)
+		if not (d:IsA("ProximityPrompt") and d.Enabled and d.Parent) then return nil end
+		local p = d.Parent
+		return p:IsA("BasePart") and p.Position or p:IsA("Attachment") and p.WorldPosition or p:IsA("Model") and p:GetPivot().Position or nil
+	end, maxDist)
+	return prompt :: ProximityPrompt?, dist
+end
+
+local function waitInterruptible(sec: number, token: number?): boolean
+	local deadline = os.clock() + sec
+	while os.clock() < deadline do
+		if token and token ~= runToken then return false end
+		task.wait(0.1)
 	end
+	return true
+end
+
+local function touchNearestTouchInterest(maxDist: number?, timeout: number?, token: number?)
+	local root = getRoot()
+	if not root then return warn("Không tìm thấy HumanoidRootPart") end
+	local deadline, part, dist = os.clock() + (timeout or 15)
+	repeat
+		if token and token ~= runToken then return end
+		part, dist = findNearestTowerTouchInterest(maxDist)
+		if part then break end
+		task.wait(0.15)
+	until os.clock() >= deadline
+	if not part then return warn("Hết thời gian chờ hoặc không có TouchInterest nào trong workspace.Tower") end
 
 	local fireTouch = rawget(_G, "firetouchinterest") or (getfenv and getfenv().firetouchinterest)
 	if type(fireTouch) == "function" then
-		pcall(fireTouch, nearestPart, root, 0)
-		task.wait(0.05)
-		pcall(fireTouch, nearestPart, root, 1)
-		print("firetouchinterest ->", nearestPart:GetFullName(), math.floor(nearestDist))
+		pcall(fireTouch, part, root, 0); task.wait(0.05); pcall(fireTouch, part, root, 1)
+		print("firetouchinterest (Tower) ->", part:GetFullName(), math.floor(dist or 0))
 	else
-		local oldCF = root.CFrame
-		root.CFrame = nearestPart.CFrame
-		task.wait(0.1)
-		root.CFrame = oldCF
-		print("Fallback chạm ->", nearestPart:GetFullName())
-	end
-end
-
-local function getPromptPosition(prompt: ProximityPrompt): Vector3?
-	local parent = prompt.Parent
-	if not parent then
-		return nil
-	end
-	if parent:IsA("BasePart") then
-		return parent.Position
-	elseif parent:IsA("Attachment") then
-		return parent.WorldPosition
-	elseif parent:IsA("Model") then
-		return parent:GetPivot().Position
-	end
-	return nil
-end
-
-local function findNearestProximityPrompt(maxDistance: number?): (ProximityPrompt?, number?)
-	local character = player.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
-	if not root then
-		return nil, nil
-	end
-
-	local nearestPrompt: ProximityPrompt? = nil
-	local nearestDist = maxDistance or math.huge
-
-	for _, desc in ipairs(workspace:GetDescendants()) do
-		if desc:IsA("ProximityPrompt") and desc.Enabled then
-			local pos = getPromptPosition(desc)
-			if pos then
-				local dist = (pos - root.Position).Magnitude
-				if dist < nearestDist then
-					nearestDist = dist
-					nearestPrompt = desc
-				end
-			end
-		end
-	end
-
-	return nearestPrompt, nearestDist
-end
-
-local function waitForNearestProximityPrompt(maxDistance: number?, timeout: number?, token: number?): ProximityPrompt?
-	local deadline = timeout and (os.clock() + timeout) or nil
-	while true do
-		if token and token ~= runToken then
-			return nil
-		end
-		local ok, prompt, dist = pcall(findNearestProximityPrompt, maxDistance)
-		if ok and prompt then
-			print("Đã phát hiện ProximityPrompt gần nhất:", prompt:GetFullName(), "khoảng cách:", math.floor(dist or 0))
-			return prompt
-		end
-		if deadline and os.clock() >= deadline then
-			warn("Hết thời gian chờ ProximityPrompt gần player")
-			return nil
-		end
-		task.wait(0.2)
+		local old = root.CFrame; root.CFrame = part.CFrame; task.wait(0.1); root.CFrame = old
+		print("Fallback chạm (Tower) ->", part:GetFullName())
 	end
 end
 
@@ -163,345 +109,189 @@ local function firePromptDirect(prompt: ProximityPrompt)
 		pcall(firePrompt, prompt)
 		print("fireproximityprompt ->", prompt:GetFullName())
 	else
-		pcall(function()
-			prompt:InputHoldBegin()
-			task.wait(math.max(prompt.HoldDuration, 0.05))
-			prompt:InputHoldEnd()
-		end)
+		pcall(function() prompt:InputHoldBegin(); task.wait(math.max(prompt.HoldDuration, 0.05)); prompt:InputHoldEnd() end)
 		print("Fallback ProximityPrompt ->", prompt:GetFullName())
 	end
 end
 
+local function firePromptUntilFight(maxDist: number?, timeout: number?, token: number?, interval: number?, onAttempt: ((number) -> ())?): GuiObject?
+	local existing = getFightGui()
+	if existing then return existing end
+	local deadline, step, attempts = os.clock() + (timeout or promptTimeout), interval or promptRetryInterval, 0
+	while os.clock() < deadline do
+		if token and token ~= runToken then return nil end
+		existing = getFightGui(); if existing then return existing end
+		local ok, prompt, dist = pcall(findNearestTowerProximityPrompt, maxDist)
+		if ok and prompt and prompt.Parent then
+			attempts += 1
+			if onAttempt then onAttempt(attempts) end
+			firePromptDirect(prompt)
+			print("Lặp firePrompt lần", attempts, "->", prompt:GetFullName(), "dist:", math.floor(dist or 0))
+		end
+		local poll = os.clock() + step
+		while os.clock() < poll do
+			if token and token ~= runToken then return nil end
+			local f = getFightGui()
+			if f then print("Đã phát hiện Fight GUI hiện lên (sau", attempts, "lần firePrompt)"); return f end
+			task.wait(0.1)
+		end
+	end
+	warn("Hết thời gian lặp firePrompt mà Fight chưa hiện lên")
+end
+
 local function tpToPosition(targetPos: Vector3)
-	local character = player.Character or player.CharacterAdded:Wait()
-	local root = character:WaitForChild("HumanoidRootPart", 10) :: BasePart?
-	if not root then
-		warn("Không tìm thấy HumanoidRootPart để TP")
-		return
-	end
-
-	root.Anchored = false
-	root.AssemblyLinearVelocity = Vector3.zero
-	root.AssemblyAngularVelocity = Vector3.zero
-
-	local lookDir = Vector3.new(WALK_POS.X, targetPos.Y, WALK_POS.Z)
-	local goalCFrame = CFrame.lookAt(targetPos + Vector3.new(0, 2.5, 0), lookDir + Vector3.new(0, 2.5, 0))
-
-	if character.PrimaryPart then
-		character:PivotTo(goalCFrame)
-	else
-		root.CFrame = goalCFrame
-	end
-
+	local char = player.Character or player.CharacterAdded:Wait()
+	local root = char:WaitForChild("HumanoidRootPart", 10) :: BasePart?
+	if not root then return warn("Không tìm thấy HumanoidRootPart để TP") end
+	root.Anchored, root.AssemblyLinearVelocity, root.AssemblyAngularVelocity = false, Vector3.zero, Vector3.zero
+	local cf = CFrame.lookAt(targetPos + Vector3.new(0, 2.5, 0), Vector3.new(WALK_POS.X, targetPos.Y + 2.5, WALK_POS.Z))
+	if char.PrimaryPart then char:PivotTo(cf) else root.CFrame = cf end
 	print("Đã TP tới:", targetPos.X, targetPos.Y, targetPos.Z)
 end
 
 local function walkToPosition(targetPos: Vector3, timeout: number?)
-	local character = player.Character or player.CharacterAdded:Wait()
-	local root = character:WaitForChild("HumanoidRootPart", 10) :: BasePart?
-	local humanoid = character:FindFirstChildOfClass("Humanoid")
-	if not root or not humanoid then
-		warn("Không tìm thấy Humanoid hoặc HumanoidRootPart để đi bộ")
-		return
-	end
-
-	humanoid.WalkSpeed = math.max(humanoid.WalkSpeed, 16)
-	humanoid:MoveTo(targetPos)
-
-	local deadline = os.clock() + (timeout or 4)
-	local reached = false
-	local conn: RBXScriptConnection?
-	conn = humanoid.MoveToFinished:Connect(function(ok)
-		reached = ok
-	end)
-
+	local char = player.Character or player.CharacterAdded:Wait()
+	local root, hum = char:WaitForChild("HumanoidRootPart", 10) :: BasePart?, char:FindFirstChildOfClass("Humanoid")
+	if not (root and hum) then return warn("Không tìm thấy Humanoid hoặc HumanoidRootPart để đi bộ") end
+	hum.WalkSpeed = math.max(hum.WalkSpeed, 16)
+	hum:MoveTo(targetPos)
+	local deadline, reached = os.clock() + (timeout or 4), false
+	local conn = hum.MoveToFinished:Connect(function(ok) reached = ok end)
 	while os.clock() < deadline do
-		if reached then
-			break
-		end
-		local flatDist = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(targetPos.X, 0, targetPos.Z)).Magnitude
-		if flatDist <= 1.2 then
-			break
-		end
+		if reached or (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(targetPos.X, 0, targetPos.Z)).Magnitude <= 1.2 then break end
 		task.wait(0.05)
 	end
-
-	if conn then
-		conn:Disconnect()
-	end
-
+	conn:Disconnect()
 	print("Đã đi bộ tới:", targetPos.X, targetPos.Y, targetPos.Z)
 end
 
 local function waitForResultVisible(resultGui: GuiObject?, timeout: number?, token: number?): boolean
-	if not resultGui then
-		return false
-	end
-	if resultGui.Visible then
-		return true
-	end
-
-	local deadline = timeout and (os.clock() + timeout) or nil
+	if not resultGui then return false end
+	local deadline = os.clock() + (timeout or 120)
 	while not resultGui.Visible do
-		if token and token ~= runToken then
-			return false
-		end
-		if deadline and os.clock() >= deadline then
-			return false
-		end
+		if (token and token ~= runToken) or os.clock() >= deadline then return false end
 		task.wait(0.15)
 	end
 	return true
 end
 
-local function waitInterruptible(seconds: number, token: number?): boolean
-	local deadline = os.clock() + seconds
-	while os.clock() < deadline do
-		if token and token ~= runToken then
-			return false
-		end
-		task.wait(0.1)
+local function spamContinueUntilResultGone(resultGui: GuiObject?, token: number?, maxAttempts: number?): boolean
+	if not (resultGui and resultGui:IsA("GuiObject")) then return false end
+	local attempts, limit = 0, maxAttempts or 40
+	while resultGui.Visible and attempts < limit do
+		if token and token ~= runToken then return false end
+		local btn = resultGui:FindFirstChild("Continue")
+		if btn and btn:IsA("GuiObject") then clickGui(btn); print("Click Continue lần", attempts + 1) else clickScale(1010, 475) end
+		attempts += 1; task.wait(0.25)
 	end
-	return true
+	if not resultGui.Visible then print("Result đã tắt sau", attempts, "lần click Continue"); return true end
+	warn("Result vẫn còn hiện sau", attempts, "lần click"); return false
 end
 
--- ================= UI =================
 local function createUi()
 	local parentGui = PlayerGui
-	pcall(function()
-		if gethui then
-			parentGui = gethui()
-		end
-	end)
-
-	local old = parentGui:FindFirstChild("AutoFightPanel")
-	if old then
-		old:Destroy()
-	end
+	pcall(function() if gethui then parentGui = gethui() end end)
+	local old = parentGui:FindFirstChild("AutoFightPanel"); if old then old:Destroy() end
 
 	local screenGui = Instance.new("ScreenGui")
-	screenGui.Name = "AutoFightPanel"
-	screenGui.ResetOnSpawn = false
-	screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-	screenGui.Parent = parentGui
+	screenGui.Name, screenGui.ResetOnSpawn, screenGui.ZIndexBehavior, screenGui.Parent = "AutoFightPanel", false, Enum.ZIndexBehavior.Sibling, parentGui
 
 	local frame = Instance.new("Frame")
-	frame.Size = UDim2.fromOffset(264, 168)
-	frame.Position = UDim2.new(0.5, -132, 0.15, 0)
-	frame.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
-	frame.BorderSizePixel = 0
-	frame.Active = true
-	frame.Draggable = true
-	frame.Parent = screenGui
+	frame.Size, frame.Position, frame.BackgroundColor3, frame.BorderSizePixel, frame.Active, frame.Draggable, frame.Parent =
+		UDim2.fromOffset(264, 168), UDim2.new(0.5, -132, 0.15, 0), Color3.fromRGB(24, 26, 32), 0, true, true, screenGui
+	Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+	local stroke = Instance.new("UIStroke", frame); stroke.Color, stroke.Thickness = Color3.fromRGB(65, 72, 92), 1
 
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, 10)
-	corner.Parent = frame
+	local function makeLabel(size, pos, text, color, ts, font)
+		local l = Instance.new("TextLabel", frame)
+		l.Size, l.Position, l.BackgroundTransparency, l.Text, l.TextColor3, l.TextSize, l.Font, l.TextXAlignment =
+			size, pos, 1, text, color, ts, font, Enum.TextXAlignment.Left
+		return l
+	end
+	makeLabel(UDim2.new(1, -36, 0, 32), UDim2.fromOffset(12, 4), "Auto Fight Runner", Color3.fromRGB(240, 244, 255), 15, Enum.Font.GothamBold)
+	local statusLabel = makeLabel(UDim2.new(1, -24, 0, 22), UDim2.fromOffset(12, 38), "Trạng thái: Sẵn sàng", Color3.fromRGB(165, 178, 200), 12, Enum.Font.Gotham)
 
-	local stroke = Instance.new("UIStroke")
-	stroke.Color = Color3.fromRGB(65, 72, 92)
-	stroke.Thickness = 1
-	stroke.Parent = frame
+	local function makeBtn(size, pos, text, ts, radius)
+		local b = Instance.new("TextButton", frame)
+		b.Size, b.Position, b.Text, b.TextSize, b.Font = size, pos, text, ts, Enum.Font.GothamBold
+		Instance.new("UICorner", b).CornerRadius = UDim.new(0, radius)
+		return b
+	end
+	local closeBtn = makeBtn(UDim2.fromOffset(24, 24), UDim2.new(1, -30, 0, 8), "X", 13, 6)
+	closeBtn.BackgroundColor3, closeBtn.TextColor3 = Color3.fromRGB(45, 49, 60), Color3.fromRGB(230, 230, 230)
+	local loopBtn = makeBtn(UDim2.new(1, -24, 0, 32), UDim2.fromOffset(12, 64), "", 12, 7)
+	local actionBtn = makeBtn(UDim2.new(1, -24, 0, 46), UDim2.fromOffset(12, 104), "", 14, 8)
 
-	local title = Instance.new("TextLabel")
-	title.Size = UDim2.new(1, -36, 0, 32)
-	title.Position = UDim2.fromOffset(12, 4)
-	title.BackgroundTransparency = 1
-	title.Text = "Auto Fight Runner"
-	title.TextColor3 = Color3.fromRGB(240, 244, 255)
-	title.TextSize = 15
-	title.Font = Enum.Font.GothamBold
-	title.TextXAlignment = Enum.TextXAlignment.Left
-	title.Parent = frame
-
-	local closeBtn = Instance.new("TextButton")
-	closeBtn.Size = UDim2.fromOffset(24, 24)
-	closeBtn.Position = UDim2.new(1, -30, 0, 8)
-	closeBtn.BackgroundColor3 = Color3.fromRGB(45, 49, 60)
-	closeBtn.Text = "X"
-	closeBtn.TextColor3 = Color3.fromRGB(230, 230, 230)
-	closeBtn.TextSize = 13
-	closeBtn.Font = Enum.Font.GothamBold
-	closeBtn.Parent = frame
-
-	local closeCorner = Instance.new("UICorner")
-	closeCorner.CornerRadius = UDim.new(0, 6)
-	closeCorner.Parent = closeBtn
-
-	local statusLabel = Instance.new("TextLabel")
-	statusLabel.Size = UDim2.new(1, -24, 0, 22)
-	statusLabel.Position = UDim2.fromOffset(12, 38)
-	statusLabel.BackgroundTransparency = 1
-	statusLabel.Text = "Trạng thái: Sẵn sàng"
-	statusLabel.TextColor3 = Color3.fromRGB(165, 178, 200)
-	statusLabel.TextSize = 12
-	statusLabel.Font = Enum.Font.Gotham
-	statusLabel.TextXAlignment = Enum.TextXAlignment.Left
-	statusLabel.Parent = frame
-
-	local loopBtn = Instance.new("TextButton")
-	loopBtn.Size = UDim2.new(1, -24, 0, 32)
-	loopBtn.Position = UDim2.fromOffset(12, 64)
-	loopBtn.TextSize = 12
-	loopBtn.Font = Enum.Font.GothamBold
-	loopBtn.Parent = frame
-
-	local loopCorner = Instance.new("UICorner")
-	loopCorner.CornerRadius = UDim.new(0, 7)
-	loopCorner.Parent = loopBtn
-
-	local actionBtn = Instance.new("TextButton")
-	actionBtn.Size = UDim2.new(1, -24, 0, 46)
-	actionBtn.Position = UDim2.fromOffset(12, 104)
-	actionBtn.TextSize = 14
-	actionBtn.Font = Enum.Font.GothamBold
-	actionBtn.Parent = frame
-
-	local btnCorner = Instance.new("UICorner")
-	btnCorner.CornerRadius = UDim.new(0, 8)
-	btnCorner.Parent = actionBtn
-
+	local function setStatus(t, c) statusLabel.Text = "Trạng thái: " .. t; if c then statusLabel.TextColor3 = c end end
 	local function refreshLoopBtn()
-		if isLoopEnabled then
-			loopBtn.Text = "LẶP LẠI: BẬT (nghỉ " .. tostring(loopDelay) .. "s)"
-			loopBtn.BackgroundColor3 = Color3.fromRGB(34, 94, 72)
-			loopBtn.TextColor3 = Color3.fromRGB(190, 255, 220)
-		else
-			loopBtn.Text = "LẶP LẠI: TẮT (chạy 1 lần)"
-			loopBtn.BackgroundColor3 = Color3.fromRGB(52, 57, 70)
-			loopBtn.TextColor3 = Color3.fromRGB(205, 212, 225)
-		end
+		loopBtn.Text = isLoopEnabled and ("LẶP LẠI: BẬT (nghỉ " .. loopDelay .. "s)") or "LẶP LẠI: TẮT (chạy 1 lần)"
+		loopBtn.BackgroundColor3 = isLoopEnabled and Color3.fromRGB(34, 94, 72) or Color3.fromRGB(52, 57, 70)
+		loopBtn.TextColor3 = isLoopEnabled and Color3.fromRGB(190, 255, 220) or Color3.fromRGB(205, 212, 225)
 	end
-
-	local function setStatus(text, color)
-		statusLabel.Text = "Trạng thái: " .. text
-		if color then
-			statusLabel.TextColor3 = color
-		end
+	local function setButtonRunning(r)
+		actionBtn.Text = r and "DỪNG LẠI" or "BẮT ĐẦU CHẠY"
+		actionBtn.BackgroundColor3 = r and Color3.fromRGB(220, 68, 68) or Color3.fromRGB(52, 130, 246)
+		actionBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 	end
-
-	local function setButtonRunning(running)
-		if running then
-			actionBtn.Text = "DỪNG LẠI"
-			actionBtn.BackgroundColor3 = Color3.fromRGB(220, 68, 68)
-			actionBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-		else
-			actionBtn.Text = "BẮT ĐẦU CHẠY"
-			actionBtn.BackgroundColor3 = Color3.fromRGB(52, 130, 246)
-			actionBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-		end
-	end
-
-	refreshLoopBtn()
-	setButtonRunning(false)
+	refreshLoopBtn(); setButtonRunning(false)
 
 	local function runOnce(token: number, cycle: number)
 		setStatus("Vòng #" .. cycle .. " - TP & đi bộ...", Color3.fromRGB(120, 200, 255))
-		tpToPosition(TARGET_POS)
-		walkToPosition(WALK_POS, 4)
+		tpToPosition(TARGET_POS); walkToPosition(WALK_POS, 4)
 		if token ~= runToken then return false end
 
-		setStatus("Vòng #" .. cycle .. " - Đợi 1.5s...", Color3.fromRGB(255, 215, 110))
-		if not waitInterruptible(1.5, token) then return false end
-
-		setStatus("Vòng #" .. cycle .. " - Tìm Prompt...", Color3.fromRGB(255, 215, 110))
-		local foundPrompt = waitForNearestProximityPrompt(100, 15, token)
+		setStatus("Vòng #" .. cycle .. " - Lặp Prompt mở Fight...", Color3.fromRGB(255, 215, 110))
+		local fightGui = firePromptUntilFight(100, promptTimeout, token, promptRetryInterval, function(a)
+			setStatus("Vòng #" .. cycle .. " - Prompt lần #" .. a .. "...", Color3.fromRGB(255, 215, 110))
+		end)
 		if token ~= runToken then return false end
-		if foundPrompt then
-			firePromptDirect(foundPrompt)
+		if not fightGui then setStatus("Vòng #" .. cycle .. " - Không mở được Fight", Color3.fromRGB(255, 130, 130)); return false end
+
+		if not waitInterruptible(0.25, token) then return false end
+		clickScale(1010, 475); task.wait(0.15); clickScale(1010, 475); clickScale(1010, 475); task.wait(0.15); clickScale(1010, 475)
+
+		local resultGui = fightGui:FindFirstChild("Result")
+		if not (resultGui and resultGui:IsA("GuiObject")) then
+			warn("Không tìm thấy Result trong Fight"); setStatus("Vòng #" .. cycle .. " - Không thấy Result", Color3.fromRGB(255, 130, 130)); return false
 		end
 
-		local hud = gui or PlayerGui:FindFirstChild("Hud")
-		local hudRoot = hud and hud:FindFirstChild("Root")
-		local fight = hudRoot and hudRoot:FindFirstChild("Fight")
-		local resultGui = fight and fight:FindFirstChild("Result")
+		setStatus("Vòng #" .. cycle .. " - Đợi Result...", Color3.fromRGB(255, 215, 110))
+		if not waitForResultVisible(resultGui, 120, token) then setStatus("Vòng #" .. cycle .. " - Hết giờ Result", Color3.fromRGB(255, 130, 130)); return false end
+		if token ~= runToken then return false end
 
-		if not waitInterruptible(0.3, token) then return false end
-		clickScale(1010, 475)
-		task.wait(0.2)
-		clickScale(1010, 475)
-		clickScale(1010, 475)
-		task.wait(0.2)
-		clickScale(1010, 475)
-		if resultGui and resultGui:IsA("GuiObject") then
-			setStatus("Vòng #" .. cycle .. " - Đợi Result...", Color3.fromRGB(255, 215, 110))
-			if waitForResultVisible(resultGui, 120, token) then
-				if token ~= runToken then return false end
-				local continueBtn = resultGui:FindFirstChild("Continue")
-				if continueBtn then
-					clickGui(continueBtn)
-				end
-				if not waitInterruptible(0.3, token) then return false end
-				touchNearestTouchInterest(150)
-				setStatus("Vòng #" .. cycle .. " - Hoàn tất!", Color3.fromRGB(95, 220, 140))
-				return true
-			else
-				warn("Hết thời gian chờ hoặc không tìm thấy Result GUI")
-				setStatus("Vòng #" .. cycle .. " - Hết giờ Result", Color3.fromRGB(255, 130, 130))
-				return false
-			end
-		else
-			warn("Hết thời gian chờ hoặc không tìm thấy Result GUI")
-			setStatus("Vòng #" .. cycle .. " - Không thấy Result", Color3.fromRGB(255, 130, 130))
-			return false
-		end
+		setStatus("Vòng #" .. cycle .. " - Spam Continue...", Color3.fromRGB(255, 180, 100))
+		if not spamContinueUntilResultGone(resultGui, token, 40) then setStatus("Vòng #" .. cycle .. " - Result chưa tắt", Color3.fromRGB(255, 130, 130)); return false end
+		if token ~= runToken then return false end
+
+		setStatus("Vòng #" .. cycle .. " - Đợi Tower Touch...", Color3.fromRGB(255, 215, 110))
+		touchNearestTouchInterest(150, 20, token)
+		if token ~= runToken then return false end
+
+		setStatus("Vòng #" .. cycle .. " - Hoàn tất!", Color3.fromRGB(95, 220, 140))
+		return true
 	end
 
 	local function runFlow()
 		runToken += 1
-		local token = runToken
-		isRunning = true
-		setButtonRunning(true)
-
-		local cycle = 0
+		local token, cycle = runToken, 0
+		isRunning = true; setButtonRunning(true)
 		while token == runToken do
 			cycle += 1
-			local ok, err = pcall(function()
-				runOnce(token, cycle)
-			end)
-
-			if not ok then
-				warn("Lỗi luồng:", err)
-				setStatus("Lỗi vòng #" .. cycle .. ": xem Output", Color3.fromRGB(255, 100, 100))
-			end
-
-			if token ~= runToken or not isLoopEnabled then
-				break
-			end
-
+			local ok, err = pcall(runOnce, token, cycle)
+			if not ok then warn("Lỗi luồng:", err); setStatus("Lỗi vòng #" .. cycle .. ": xem Output", Color3.fromRGB(255, 100, 100)) end
+			if token ~= runToken or not isLoopEnabled then break end
 			setStatus("Nghỉ " .. loopDelay .. "s trước vòng #" .. (cycle + 1) .. "...", Color3.fromRGB(185, 200, 230))
-			if not waitInterruptible(loopDelay, token) then
-				break
-			end
+			if not waitInterruptible(loopDelay, token) then break end
 		end
-
-		if token == runToken then
-			isRunning = false
-			setButtonRunning(false)
-		end
+		if token == runToken then isRunning = false; setButtonRunning(false) end
 	end
 
-	loopBtn.MouseButton1Click:Connect(function()
-		isLoopEnabled = not isLoopEnabled
-		refreshLoopBtn()
-	end)
-
+	loopBtn.MouseButton1Click:Connect(function() isLoopEnabled = not isLoopEnabled; refreshLoopBtn() end)
 	actionBtn.MouseButton1Click:Connect(function()
-		if isRunning then
-			runToken += 1
-			isRunning = false
-			setButtonRunning(false)
-			setStatus("Đã dừng", Color3.fromRGB(255, 170, 110))
-		else
-			task.spawn(runFlow)
-		end
+		if isRunning then runToken += 1; isRunning = false; setButtonRunning(false); setStatus("Đã dừng", Color3.fromRGB(255, 170, 110))
+		else task.spawn(runFlow) end
 	end)
-
-	closeBtn.MouseButton1Click:Connect(function()
-		runToken += 1
-		isRunning = false
-		screenGui:Destroy()
-	end)
+	closeBtn.MouseButton1Click:Connect(function() runToken += 1; isRunning = false; screenGui:Destroy() end)
 end
 
 createUi()
