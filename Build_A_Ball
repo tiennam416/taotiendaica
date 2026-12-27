@@ -16,7 +16,7 @@ local WALK_POS = Vector3.new(292, 3, 123)
 
 local isRunning = false
 local isLoopEnabled = true -- bật sẵn lặp; bấm nút Loop để đổi
-local loopDelay = 0.5     -- thời gian nghỉ giữa các vòng (giây)
+local loopDelay = 0.4     -- thời gian nghỉ giữa các vòng (giây)
 local runToken = 0
 
 local function clickScale(px, py)
