@@ -197,30 +197,99 @@ local function createUi()
 	screenGui.Name, screenGui.ResetOnSpawn, screenGui.ZIndexBehavior, screenGui.Parent = "AutoFightPanel", false, Enum.ZIndexBehavior.Sibling, parentGui
 
 	local frame = Instance.new("Frame")
-	frame.Size, frame.Position, frame.BackgroundColor3, frame.BorderSizePixel, frame.Active, frame.Draggable, frame.Parent =
-		UDim2.fromOffset(264, 168), UDim2.new(0.5, -132, 0.15, 0), Color3.fromRGB(24, 26, 32), 0, true, true, screenGui
+	frame.AutomaticSize = Enum.AutomaticSize.Y
+	frame.Size = UDim2.fromOffset(276, 0)
+	frame.Position = UDim2.new(0.5, -138, 0.14, 0)
+	frame.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
+	frame.BorderSizePixel, frame.Active, frame.Draggable, frame.Parent = 0, true, true, screenGui
 	Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
-	local stroke = Instance.new("UIStroke", frame); stroke.Color, stroke.Thickness = Color3.fromRGB(65, 72, 92), 1
 
-	local function makeLabel(size, pos, text, color, ts, font)
-		local l = Instance.new("TextLabel", frame)
-		l.Size, l.Position, l.BackgroundTransparency, l.Text, l.TextColor3, l.TextSize, l.Font, l.TextXAlignment =
-			size, pos, 1, text, color, ts, font, Enum.TextXAlignment.Left
-		return l
+	local stroke = Instance.new("UIStroke", frame)
+	stroke.Color, stroke.Thickness = Color3.fromRGB(65, 72, 92), 1
+
+	local pad = Instance.new("UIPadding", frame)
+	pad.PaddingTop, pad.PaddingBottom = UDim.new(0, 10), UDim.new(0, 12)
+	pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 12), UDim.new(0, 12)
+
+	local layout = Instance.new("UIListLayout", frame)
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Padding = UDim.new(0, 8)
+
+	-- Tự co dãn theo độ phân giải màn hình (chuẩn 1366x768 / 1920x1080)
+	local uiScale = Instance.new("UIScale", frame)
+	local sizeConstraint = Instance.new("UISizeConstraint", frame)
+	sizeConstraint.MinSize = Vector2.new(220, 0)
+	sizeConstraint.MaxSize = Vector2.new(420, 900)
+
+	local function updateScale()
+		local cam = workspace.CurrentCamera
+		if not cam then return end
+		local vp = cam.ViewportSize
+		local ratio = math.min(vp.X / 1280, vp.Y / 720)
+		uiScale.Scale = math.clamp(ratio, 0.75, 1.35)
 	end
-	makeLabel(UDim2.new(1, -36, 0, 32), UDim2.fromOffset(12, 4), "Auto Fight Runner", Color3.fromRGB(240, 244, 255), 15, Enum.Font.GothamBold)
-	local statusLabel = makeLabel(UDim2.new(1, -24, 0, 22), UDim2.fromOffset(12, 38), "Trạng thái: Sẵn sàng", Color3.fromRGB(165, 178, 200), 12, Enum.Font.Gotham)
+	updateScale()
+	local camConn
+	if workspace.CurrentCamera then
+		camConn = workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(updateScale)
+	end
+	screenGui.Destroying:Connect(function()
+		if camConn then camConn:Disconnect() end
+	end)
 
-	local function makeBtn(size, pos, text, ts, radius)
-		local b = Instance.new("TextButton", frame)
-		b.Size, b.Position, b.Text, b.TextSize, b.Font = size, pos, text, ts, Enum.Font.GothamBold
+	-- Header (Title + Close)
+	local header = Instance.new("Frame")
+	header.Name, header.LayoutOrder, header.BackgroundTransparency = "Header", 1, 1
+	header.Size = UDim2.new(1, 0, 0, 28)
+	header.Parent = frame
+
+	local titleLabel = Instance.new("TextLabel")
+	titleLabel.Size = UDim2.new(1, -34, 1, 0)
+	titleLabel.BackgroundTransparency = 1
+	titleLabel.Text = "Auto Fight Runner"
+	titleLabel.TextColor3 = Color3.fromRGB(240, 244, 255)
+	titleLabel.TextSize, titleLabel.Font = 15, Enum.Font.GothamBold
+	titleLabel.TextXAlignment, titleLabel.TextTruncate = Enum.TextXAlignment.Left, Enum.TextTruncate.AtEnd
+	titleLabel.Parent = header
+
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.Size = UDim2.fromOffset(26, 26)
+	closeBtn.Position = UDim2.new(1, -26, 0.5, -13)
+	closeBtn.Text, closeBtn.TextSize, closeBtn.Font = "X", 13, Enum.Font.GothamBold
+	closeBtn.BackgroundColor3, closeBtn.TextColor3 = Color3.fromRGB(45, 49, 60), Color3.fromRGB(230, 230, 230)
+	closeBtn.Parent = header
+	Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+
+	-- Status tự xuống dòng & tự tăng chiều cao
+	local statusLabel = Instance.new("TextLabel")
+	statusLabel.Name, statusLabel.LayoutOrder = "Status", 2
+	statusLabel.AutomaticSize = Enum.AutomaticSize.Y
+	statusLabel.Size = UDim2.new(1, 0, 0, 0)
+	statusLabel.BackgroundTransparency = 1
+	statusLabel.Text = "Trạng thái: Sẵn sàng"
+	statusLabel.TextColor3 = Color3.fromRGB(165, 178, 200)
+	statusLabel.TextSize, statusLabel.Font = 12, Enum.Font.Gotham
+	statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+	statusLabel.TextWrapped = true
+	statusLabel.Parent = frame
+
+	local function makeBtn(order, minH, ts, radius)
+		local b = Instance.new("TextButton")
+		b.LayoutOrder = order
+		b.AutomaticSize = Enum.AutomaticSize.Y
+		b.Size = UDim2.new(1, 0, 0, minH)
+		b.TextSize, b.Font = ts, Enum.Font.GothamBold
+		b.TextWrapped = true
+		b.Parent = frame
 		Instance.new("UICorner", b).CornerRadius = UDim.new(0, radius)
+		local bPad = Instance.new("UIPadding", b)
+		bPad.PaddingLeft, bPad.PaddingRight = UDim.new(0, 8), UDim.new(0, 8)
+		bPad.PaddingTop, bPad.PaddingBottom = UDim.new(0, 4), UDim.new(0, 4)
 		return b
 	end
-	local closeBtn = makeBtn(UDim2.fromOffset(24, 24), UDim2.new(1, -30, 0, 8), "X", 13, 6)
-	closeBtn.BackgroundColor3, closeBtn.TextColor3 = Color3.fromRGB(45, 49, 60), Color3.fromRGB(230, 230, 230)
-	local loopBtn = makeBtn(UDim2.new(1, -24, 0, 32), UDim2.fromOffset(12, 64), "", 12, 7)
-	local actionBtn = makeBtn(UDim2.new(1, -24, 0, 46), UDim2.fromOffset(12, 104), "", 14, 8)
+
+	local loopBtn = makeBtn(3, 32, 12, 7)
+	local actionBtn = makeBtn(4, 44, 14, 8)
 
 	local function setStatus(t, c) statusLabel.Text = "Trạng thái: " .. t; if c then statusLabel.TextColor3 = c end end
 	local function refreshLoopBtn()
