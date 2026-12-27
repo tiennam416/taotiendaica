@@ -418,7 +418,11 @@ local function createUi()
 
 		if not waitInterruptible(0.3, token) then return false end
 		clickScale(1010, 475)
-
+		task.wait(0.2)
+		clickScale(1010, 475)
+		clickScale(1010, 475)
+		task.wait(0.2)
+		clickScale(1010, 475)
 		if resultGui and resultGui:IsA("GuiObject") then
 			setStatus("Vòng #" .. cycle .. " - Đợi Result...", Color3.fromRGB(255, 215, 110))
 			if waitForResultVisible(resultGui, 120, token) then
