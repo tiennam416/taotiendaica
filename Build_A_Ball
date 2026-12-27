@@ -401,8 +401,8 @@ local function createUi()
 		walkToPosition(WALK_POS, 4)
 		if token ~= runToken then return false end
 
-		setStatus("Vòng #" .. cycle .. " - Đợi 3s...", Color3.fromRGB(255, 215, 110))
-		if not waitInterruptible(3, token) then return false end
+		setStatus("Vòng #" .. cycle .. " - Đợi 1.5s...", Color3.fromRGB(255, 215, 110))
+		if not waitInterruptible(1.5, token) then return false end
 
 		setStatus("Vòng #" .. cycle .. " - Tìm Prompt...", Color3.fromRGB(255, 215, 110))
 		local foundPrompt = waitForNearestProximityPrompt(100, 15, token)
