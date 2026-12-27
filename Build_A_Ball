@@ -248,7 +248,7 @@ local function createUi()
 		if not fightGui then setStatus("Vòng #" .. cycle .. " - Không mở được Fight", Color3.fromRGB(255, 130, 130)); return false end
 
 		if not waitInterruptible(0.25, token) then return false end
-		clickScale(1010, 475); task.wait(0.15); clickScale(1010, 475); clickScale(1010, 475); task.wait(0.15); clickScale(1010, 475)
+		clickScale(1850, 475); task.wait(0.15); clickScale(1850, 475); clickScale(1850, 475); task.wait(0.15); clickScale(1850, 475)
 
 		local resultGui = fightGui:FindFirstChild("Result")
 		if not (resultGui and resultGui:IsA("GuiObject")) then
