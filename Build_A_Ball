@@ -1,10 +1,200 @@
 local Players, GuiService, vim = game:GetService("Players"), game:GetService("GuiService"), game:GetService("VirtualInputManager")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
 local player = Players.LocalPlayer
 local PlayerGui = player:WaitForChild("PlayerGui")
 local hud = PlayerGui:WaitForChild("Hud", 10)
 
 local TARGET_POS, WALK_POS = Vector3.new(292, 3, 110), Vector3.new(292, 3, 123)
 local isRunning, isLoopEnabled, loopDelay, promptRetryInterval, promptTimeout, runToken = false, true, 0.4, 0.7, 30, 0
+
+-- Cấu hình Auto Buy
+local BUY_ITEMS = { "axe", "sword", "dagger", "pickaxe", "shield", "bow" }
+local selectedItems: { [string]: boolean } = {}
+for _, name in ipairs(BUY_ITEMS) do
+	selectedItems[name] = true
+end
+
+local CRATE_ITEM_MAP = {
+	-- Ví dụ nếu tên crate khác tên item:
+	-- Crate_bow = "bow",
+}
+
+local autoBuyLoopEnabled = true     -- Lặp đi lặp lại auto buy
+local autoBuyLoopInterval = 5.0     -- Thời gian nghỉ giữa các vòng lặp quét mua
+local autoBuyEachCycle = false      -- Đặt true nếu muốn ép mua thêm đầu mỗi vòng runOnce
+local buyDelay = 0.18
+local stockPollInterval = 0.12
+local maxBuyAttemptsPerItem = 25
+local buyItemTimeout = 8
+
+local autoBuyToken = 0
+local isAutoBuyingNow = false
+local lastObservedStock: { [string]: string } = {}
+local totalBoughtSession = 0
+local currentCycleSession = 0
+
+local function normalizeStockText(text: string?): string
+	if type(text) ~= "string" then return "" end
+	return text:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+end
+
+local function parseStockCount(text: string?): number
+	if type(text) ~= "string" then return 0 end
+	local afterX = text:match("[xX]%s*(%d+)")
+	if afterX then return tonumber(afterX) or 0 end
+	local firstNum = text:match("(%d+)")
+	return tonumber(firstNum) or 0
+end
+
+local function getActRemote(): RemoteEvent?
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local act = remotes and remotes:FindFirstChild("Act")
+	if act and act:IsA("RemoteEvent") then
+		return act
+	end
+	warn("Không tìm thấy ReplicatedStorage.Remotes.Act")
+	return nil
+end
+
+local function getShopList(): Instance?
+	local h = hud or PlayerGui:FindFirstChild("Hud")
+	local root = h and h:FindFirstChild("Root")
+	local shop = root and root:FindFirstChild("Shop")
+	local body = shop and shop:FindFirstChild("Body")
+	return body and body:FindFirstChild("List") or nil
+end
+
+local function resolveItemNameFromCrate(crateInstance: Instance): string?
+	if CRATE_ITEM_MAP[crateInstance.Name] then
+		return string.lower(CRATE_ITEM_MAP[crateInstance.Name])
+	end
+	local suffix = crateInstance.Name:match("^Crate_(.+)$")
+	if not suffix or suffix == "" then return nil end
+	return string.lower(suffix)
+end
+
+local function findCrateAndStock(itemName: string): (Instance?, TextLabel?)
+	local list = getShopList()
+	if not list then return nil, nil end
+	local target = string.lower(itemName)
+	for _, child in ipairs(list:GetChildren()) do
+		if child.Name:match("^Crate_") then
+			local resolved = resolveItemNameFromCrate(child)
+			if resolved == target then
+				local stockLbl = child:FindFirstChild("Stock", true)
+				if stockLbl and stockLbl:IsA("TextLabel") then
+					return child, stockLbl
+				end
+				return child, nil
+			end
+		end
+	end
+	return nil, nil
+end
+
+local function buyItemUntilStockReturns(itemName: string, reason: string?, token: number?, onStatus: ((string, Color3?) -> ())?): number
+	local actRemote = getActRemote()
+	if not actRemote then return 0 end
+
+	local _, stockLbl = findCrateAndStock(itemName)
+	local initialRawText = stockLbl and stockLbl.Text or nil
+	local initialNorm = normalizeStockText(initialRawText)
+
+	if stockLbl and parseStockCount(initialRawText) <= 0 then
+		lastObservedStock[itemName] = initialNorm
+		return 0
+	end
+
+	if initialNorm ~= "" and lastObservedStock[itemName] == initialNorm and reason == "loop" then
+		return 0
+	end
+
+	local bought = 0
+	local sawTextChange = false
+	local startClock = os.clock()
+
+	for attempt = 1, maxBuyAttemptsPerItem do
+		if token and token ~= autoBuyToken then break end
+		if os.clock() - startClock >= buyItemTimeout then break end
+
+		_, stockLbl = findCrateAndStock(itemName)
+		local currentRaw = stockLbl and stockLbl.Text or nil
+		local currentNorm = normalizeStockText(currentRaw)
+
+		if stockLbl and initialNorm ~= "" then
+			if currentNorm ~= initialNorm then
+				sawTextChange = true
+			elseif sawTextChange then
+				lastObservedStock[itemName] = currentNorm
+				print(string.format("[AutoBuy] '%s' Stock quay lại '%s' sau %d lần -> dừng đợt này", itemName, tostring(currentRaw), bought))
+				break
+			end
+
+			if parseStockCount(currentRaw) <= 0 then
+				lastObservedStock[itemName] = currentNorm
+				break
+			end
+		end
+
+		if onStatus then
+			onStatus(string.format("Mua %s (#%d)...", itemName, attempt), Color3.fromRGB(125, 211, 252))
+		end
+
+		local ok, err = pcall(function()
+			actRemote:FireServer("buy", itemName)
+		end)
+		if ok then
+			bought += 1
+			totalBoughtSession += 1
+			print(string.format("[AutoBuy] FireServer buy '%s' lần %d (%s)", itemName, bought, reason or "manual"))
+		else
+			warn(string.format("[AutoBuy] Lỗi mua '%s': %s", itemName, tostring(err)))
+			break
+		end
+
+		local waitDeadline = os.clock() + buyDelay
+		while os.clock() < waitDeadline do
+			if token and token ~= autoBuyToken then return bought end
+			_, stockLbl = findCrateAndStock(itemName)
+			if stockLbl and initialNorm ~= "" then
+				local nowNorm = normalizeStockText(stockLbl.Text)
+				if nowNorm ~= initialNorm then
+					sawTextChange = true
+				elseif sawTextChange then
+					lastObservedStock[itemName] = nowNorm
+					print(string.format("[AutoBuy] '%s' Stock quay lại '%s' -> dừng sớm", itemName, stockLbl.Text))
+					return bought
+				end
+			end
+			task.wait(math.min(stockPollInterval, math.max(0.02, waitDeadline - os.clock())))
+		end
+	end
+
+	_, stockLbl = findCrateAndStock(itemName)
+	if stockLbl then
+		lastObservedStock[itemName] = normalizeStockText(stockLbl.Text)
+	end
+
+	return bought
+end
+
+local function buySelectedItems(reason: string?, token: number?, onStatus: ((string, Color3?) -> ())?): number
+	if isAutoBuyingNow and reason == "loop" then return 0 end
+	isAutoBuyingNow = true
+	local totalBought = 0
+	local ok, err = pcall(function()
+		for _, itemName in ipairs(BUY_ITEMS) do
+			if token and token ~= autoBuyToken then break end
+			if selectedItems[itemName] then
+				totalBought += buyItemUntilStockReturns(itemName, reason, token, onStatus)
+			end
+		end
+	end)
+	isAutoBuyingNow = false
+	if not ok then warn("[AutoBuy] Lỗi:", err) end
+	return totalBought
+end
 
 local function mouseClick(x, y, hold)
 	vim:SendMouseButtonEvent(x, y, 0, true, game, 0)
@@ -193,40 +383,57 @@ local function createUi()
 	pcall(function() if gethui then parentGui = gethui() end end)
 	local old = parentGui:FindFirstChild("AutoFightPanel"); if old then old:Destroy() end
 
+	local C = {
+		bg = Color3.fromRGB(15, 18, 26),
+		surface = Color3.fromRGB(23, 28, 40),
+		surfaceAlt = Color3.fromRGB(30, 36, 52),
+		border = Color3.fromRGB(52, 62, 88),
+		borderHi = Color3.fromRGB(96, 165, 250),
+		text = Color3.fromRGB(241, 245, 249),
+		muted = Color3.fromRGB(148, 163, 184),
+		accent = Color3.fromRGB(59, 130, 246),
+		accentHover = Color3.fromRGB(37, 99, 235),
+		emerald = Color3.fromRGB(16, 185, 129),
+		emeraldBg = Color3.fromRGB(16, 63, 52),
+		violet = Color3.fromRGB(139, 92, 246),
+		violetBg = Color3.fromRGB(48, 33, 86),
+		danger = Color3.fromRGB(239, 68, 68),
+		warn = Color3.fromRGB(245, 158, 11),
+	}
+
 	local screenGui = Instance.new("ScreenGui")
 	screenGui.Name, screenGui.ResetOnSpawn, screenGui.ZIndexBehavior, screenGui.Parent = "AutoFightPanel", false, Enum.ZIndexBehavior.Sibling, parentGui
 
 	local frame = Instance.new("Frame")
 	frame.AutomaticSize = Enum.AutomaticSize.Y
-	frame.Size = UDim2.fromOffset(276, 0)
-	frame.Position = UDim2.new(0.5, -138, 0.14, 0)
-	frame.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
-	frame.BorderSizePixel, frame.Active, frame.Draggable, frame.Parent = 0, true, true, screenGui
-	Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+	frame.Size = UDim2.fromOffset(316, 0)
+	frame.Position = UDim2.new(0.5, -158, 0.13, 0)
+	frame.BackgroundColor3 = C.bg
+	frame.BorderSizePixel, frame.Active, frame.Parent = 0, true, screenGui
+	Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 14)
 
 	local stroke = Instance.new("UIStroke", frame)
-	stroke.Color, stroke.Thickness = Color3.fromRGB(65, 72, 92), 1
+	stroke.Color, stroke.Thickness, stroke.Transparency = C.border, 1.2, 0.15
 
 	local pad = Instance.new("UIPadding", frame)
-	pad.PaddingTop, pad.PaddingBottom = UDim.new(0, 10), UDim.new(0, 12)
-	pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 12), UDim.new(0, 12)
+	pad.PaddingTop, pad.PaddingBottom = UDim.new(0, 12), UDim.new(0, 14)
+	pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 14), UDim.new(0, 14)
 
 	local layout = Instance.new("UIListLayout", frame)
 	layout.SortOrder = Enum.SortOrder.LayoutOrder
-	layout.Padding = UDim.new(0, 8)
+	layout.Padding = UDim.new(0, 10)
 
-	-- Tự co dãn theo độ phân giải màn hình (chuẩn 1366x768 / 1920x1080)
 	local uiScale = Instance.new("UIScale", frame)
 	local sizeConstraint = Instance.new("UISizeConstraint", frame)
-	sizeConstraint.MinSize = Vector2.new(220, 0)
-	sizeConstraint.MaxSize = Vector2.new(420, 900)
+	sizeConstraint.MinSize = Vector2.new(250, 0)
+	sizeConstraint.MaxSize = Vector2.new(460, 920)
 
 	local function updateScale()
 		local cam = workspace.CurrentCamera
 		if not cam then return end
 		local vp = cam.ViewportSize
 		local ratio = math.min(vp.X / 1280, vp.Y / 720)
-		uiScale.Scale = math.clamp(ratio, 0.75, 1.35)
+		uiScale.Scale = math.clamp(ratio, 0.78, 1.3)
 	end
 	updateScale()
 	local camConn
@@ -237,41 +444,253 @@ local function createUi()
 		if camConn then camConn:Disconnect() end
 	end)
 
-	-- Header (Title + Close)
+	-- Header + kéo thả mượt
 	local header = Instance.new("Frame")
 	header.Name, header.LayoutOrder, header.BackgroundTransparency = "Header", 1, 1
-	header.Size = UDim2.new(1, 0, 0, 28)
+	header.Size = UDim2.new(1, 0, 0, 32)
 	header.Parent = frame
 
+	local dot = Instance.new("Frame")
+	dot.Size = UDim2.fromOffset(9, 9)
+	dot.Position = UDim2.new(0, 0, 0.5, -4)
+	dot.BackgroundColor3 = C.emerald
+	dot.BorderSizePixel, dot.Parent = 0, header
+	Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
+
+	local titleWrap = Instance.new("Frame")
+	titleWrap.BackgroundTransparency = 1
+	titleWrap.Position = UDim2.fromOffset(16, 0)
+	titleWrap.Size = UDim2.new(1, -80, 1, 0)
+	titleWrap.Parent = header
+
 	local titleLabel = Instance.new("TextLabel")
-	titleLabel.Size = UDim2.new(1, -34, 1, 0)
+	titleLabel.Size = UDim2.new(1, 0, 0, 18)
 	titleLabel.BackgroundTransparency = 1
 	titleLabel.Text = "Auto Fight Runner"
-	titleLabel.TextColor3 = Color3.fromRGB(240, 244, 255)
+	titleLabel.TextColor3 = C.text
 	titleLabel.TextSize, titleLabel.Font = 15, Enum.Font.GothamBold
 	titleLabel.TextXAlignment, titleLabel.TextTruncate = Enum.TextXAlignment.Left, Enum.TextTruncate.AtEnd
-	titleLabel.Parent = header
+	titleLabel.Parent = titleWrap
 
-	local closeBtn = Instance.new("TextButton")
-	closeBtn.Size = UDim2.fromOffset(26, 26)
-	closeBtn.Position = UDim2.new(1, -26, 0.5, -13)
-	closeBtn.Text, closeBtn.TextSize, closeBtn.Font = "X", 13, Enum.Font.GothamBold
-	closeBtn.BackgroundColor3, closeBtn.TextColor3 = Color3.fromRGB(45, 49, 60), Color3.fromRGB(230, 230, 230)
-	closeBtn.Parent = header
-	Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+	local subLabel = Instance.new("TextLabel")
+	subLabel.Size = UDim2.new(1, 0, 0, 14)
+	subLabel.Position = UDim2.fromOffset(0, 17)
+	subLabel.BackgroundTransparency = 1
+	subLabel.Text = "Tower & Shop Automation"
+	subLabel.TextColor3 = C.muted
+	subLabel.TextSize, subLabel.Font = 10, Enum.Font.GothamMedium
+	subLabel.TextXAlignment = Enum.TextXAlignment.Left
+	subLabel.Parent = titleWrap
 
-	-- Status tự xuống dòng & tự tăng chiều cao
+	local function makeMiniBtn(text, offsetX, bgCol)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(26, 26)
+		b.Position = UDim2.new(1, offsetX, 0.5, -13)
+		b.Text, b.TextSize, b.Font = text, 13, Enum.Font.GothamBold
+		b.BackgroundColor3, b.TextColor3 = bgCol, C.text
+		b.BorderSizePixel, b.Parent = 0, header
+		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+		local s = Instance.new("UIStroke", b)
+		s.Color, s.Thickness, s.Transparency = C.border, 1, 0.35
+		return b
+	end
+
+	local minBtn = makeMiniBtn("−", -56, C.surfaceAlt)
+	local closeBtn = makeMiniBtn("×", -26, Color3.fromRGB(69, 26, 36))
+
+	-- Dragging
+	local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
+	header.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = frame.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then dragging = false end
+			end)
+		end
+	end)
+	header.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			dragInput = input
+		end
+	end)
+	local dragConn = UserInputService.InputChanged:Connect(function(input)
+		if dragging and input == dragInput and dragStart and startPos then
+			local delta = input.Position - dragStart
+			frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end)
+	screenGui.Destroying:Connect(function()
+		if dragConn then dragConn:Disconnect() end
+	end)
+
+	local body = Instance.new("Frame")
+	body.Name, body.LayoutOrder = "Body", 2
+	body.AutomaticSize = Enum.AutomaticSize.Y
+	body.Size = UDim2.new(1, 0, 0, 0)
+	body.BackgroundTransparency = 1
+	body.Parent = frame
+
+	local bodyLayout = Instance.new("UIListLayout", body)
+	bodyLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	bodyLayout.Padding = UDim.new(0, 9)
+
+	-- Status + Metrics card
+	local statusCard = Instance.new("Frame")
+	statusCard.LayoutOrder = 1
+	statusCard.AutomaticSize = Enum.AutomaticSize.Y
+	statusCard.Size = UDim2.new(1, 0, 0, 0)
+	statusCard.BackgroundColor3 = C.surface
+	statusCard.BorderSizePixel, statusCard.Parent = 0, body
+	Instance.new("UICorner", statusCard).CornerRadius = UDim.new(0, 10)
+	local sStroke = Instance.new("UIStroke", statusCard)
+	sStroke.Color, sStroke.Thickness, sStroke.Transparency = C.border, 1, 0.45
+
+	local sPad = Instance.new("UIPadding", statusCard)
+	sPad.PaddingTop, sPad.PaddingBottom = UDim.new(0, 8), UDim.new(0, 8)
+	sPad.PaddingLeft, sPad.PaddingRight = UDim.new(0, 10), UDim.new(0, 10)
+
+	local sLayout = Instance.new("UIListLayout", statusCard)
+	sLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	sLayout.Padding = UDim.new(0, 5)
+
 	local statusLabel = Instance.new("TextLabel")
-	statusLabel.Name, statusLabel.LayoutOrder = "Status", 2
+	statusLabel.Name, statusLabel.LayoutOrder = "Status", 1
 	statusLabel.AutomaticSize = Enum.AutomaticSize.Y
 	statusLabel.Size = UDim2.new(1, 0, 0, 0)
 	statusLabel.BackgroundTransparency = 1
-	statusLabel.Text = "Trạng thái: Sẵn sàng"
-	statusLabel.TextColor3 = Color3.fromRGB(165, 178, 200)
-	statusLabel.TextSize, statusLabel.Font = 12, Enum.Font.Gotham
+	statusLabel.Text = "Sẵn sàng"
+	statusLabel.TextColor3 = C.text
+	statusLabel.TextSize, statusLabel.Font = 12, Enum.Font.GothamMedium
 	statusLabel.TextXAlignment = Enum.TextXAlignment.Left
 	statusLabel.TextWrapped = true
-	statusLabel.Parent = frame
+	statusLabel.Parent = statusCard
+
+	local metricsRow = Instance.new("Frame")
+	metricsRow.LayoutOrder = 2
+	metricsRow.BackgroundTransparency = 1
+	metricsRow.Size = UDim2.new(1, 0, 0, 16)
+	metricsRow.Parent = statusCard
+
+	local cycleLbl = Instance.new("TextLabel")
+	cycleLbl.Size = UDim2.new(0.5, 0, 1, 0)
+	cycleLbl.BackgroundTransparency = 1
+	cycleLbl.Text = "Vòng: #0"
+	cycleLbl.TextColor3 = C.muted
+	cycleLbl.TextSize, cycleLbl.Font = 11, Enum.Font.GothamMedium
+	cycleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	cycleLbl.Parent = metricsRow
+
+	local boughtLbl = Instance.new("TextLabel")
+	boughtLbl.Size = UDim2.new(0.5, 0, 1, 0)
+	boughtLbl.Position = UDim2.fromScale(0.5, 0)
+	boughtLbl.BackgroundTransparency = 1
+	boughtLbl.Text = "Đã mua: 0"
+	boughtLbl.TextColor3 = C.muted
+	boughtLbl.TextSize, boughtLbl.Font = 11, Enum.Font.GothamMedium
+	boughtLbl.TextXAlignment = Enum.TextXAlignment.Right
+	boughtLbl.Parent = metricsRow
+
+	-- Item selector card
+	local itemBox = Instance.new("Frame")
+	itemBox.Name, itemBox.LayoutOrder = "ItemSelector", 2
+	itemBox.AutomaticSize = Enum.AutomaticSize.Y
+	itemBox.Size = UDim2.new(1, 0, 0, 0)
+	itemBox.BackgroundColor3 = C.surface
+	itemBox.BorderSizePixel, itemBox.Parent = 0, body
+	Instance.new("UICorner", itemBox).CornerRadius = UDim.new(0, 10)
+	local iStroke = Instance.new("UIStroke", itemBox)
+	iStroke.Color, iStroke.Thickness, iStroke.Transparency = C.border, 1, 0.45
+
+	local itemPad = Instance.new("UIPadding", itemBox)
+	itemPad.PaddingTop, itemPad.PaddingBottom = UDim.new(0, 8), UDim.new(0, 9)
+	itemPad.PaddingLeft, itemPad.PaddingRight = UDim.new(0, 10), UDim.new(0, 10)
+
+	local itemLayout = Instance.new("UIListLayout", itemBox)
+	itemLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	itemLayout.Padding = UDim.new(0, 7)
+
+	local topBar = Instance.new("Frame")
+	topBar.LayoutOrder = 1
+	topBar.BackgroundTransparency = 1
+	topBar.Size = UDim2.new(1, 0, 0, 18)
+	topBar.Parent = itemBox
+
+	local itemHeader = Instance.new("TextLabel")
+	itemHeader.Size = UDim2.new(0.72, 0, 1, 0)
+	itemHeader.BackgroundTransparency = 1
+	itemHeader.Text = "AUTO BUY ITEMS"
+	itemHeader.TextColor3 = C.muted
+	itemHeader.TextSize, itemHeader.Font = 11, Enum.Font.GothamBold
+	itemHeader.TextXAlignment = Enum.TextXAlignment.Left
+	itemHeader.Parent = topBar
+
+	local toggleAllBtn = Instance.new("TextButton")
+	toggleAllBtn.Size = UDim2.new(0.28, 0, 1, 0)
+	toggleAllBtn.Position = UDim2.fromScale(0.72, 0)
+	toggleAllBtn.BackgroundColor3 = C.surfaceAlt
+	toggleAllBtn.Text = "Tất cả"
+	toggleAllBtn.TextColor3 = C.text
+	toggleAllBtn.TextSize, toggleAllBtn.Font = 10, Enum.Font.GothamBold
+	toggleAllBtn.BorderSizePixel, toggleAllBtn.Parent = 0, topBar
+	Instance.new("UICorner", toggleAllBtn).CornerRadius = UDim.new(0, 5)
+
+	local grid = Instance.new("Frame")
+	grid.LayoutOrder = 2
+	grid.AutomaticSize = Enum.AutomaticSize.Y
+	grid.Size = UDim2.new(1, 0, 0, 0)
+	grid.BackgroundTransparency = 1
+	grid.Parent = itemBox
+
+	local uigrid = Instance.new("UIGridLayout", grid)
+	uigrid.CellSize = UDim2.new(0.333, -5, 0, 28)
+	uigrid.CellPadding = UDim2.fromOffset(6, 6)
+	uigrid.SortOrder = Enum.SortOrder.LayoutOrder
+
+	local itemButtons: { [string]: { btn: TextButton, stroke: UIStroke } } = {}
+	local function refreshItemButtons()
+		for _, name in ipairs(BUY_ITEMS) do
+			local entry = itemButtons[name]
+			if entry then
+				local on = selectedItems[name] == true
+				entry.btn.BackgroundColor3 = on and C.emeraldBg or C.surfaceAlt
+				entry.btn.TextColor3 = on and Color3.fromRGB(167, 243, 208) or C.muted
+				entry.stroke.Color = on and C.emerald or C.border
+				entry.stroke.Transparency = on and 0.25 or 0.65
+			end
+		end
+	end
+
+	for idx, name in ipairs(BUY_ITEMS) do
+		local b = Instance.new("TextButton")
+		b.LayoutOrder = idx
+		b.Text = name
+		b.TextSize, b.Font = 11, Enum.Font.GothamBold
+		b.BorderSizePixel, b.Parent = 0, grid
+		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 7)
+		local st = Instance.new("UIStroke", b)
+		st.Thickness = 1
+		b.MouseButton1Click:Connect(function()
+			selectedItems[name] = not selectedItems[name]
+			lastObservedStock[name] = nil
+			refreshItemButtons()
+		end)
+		itemButtons[name] = { btn = b, stroke = st }
+	end
+	refreshItemButtons()
+
+	toggleAllBtn.MouseButton1Click:Connect(function()
+		local allOn = true
+		for _, name in ipairs(BUY_ITEMS) do
+			if not selectedItems[name] then allOn = false; break end
+		end
+		for _, name in ipairs(BUY_ITEMS) do
+			selectedItems[name] = not allOn
+			lastObservedStock[name] = nil
+		end
+		refreshItemButtons()
+	end)
 
 	local function makeBtn(order, minH, ts, radius)
 		local b = Instance.new("TextButton")
@@ -280,87 +699,190 @@ local function createUi()
 		b.Size = UDim2.new(1, 0, 0, minH)
 		b.TextSize, b.Font = ts, Enum.Font.GothamBold
 		b.TextWrapped = true
-		b.Parent = frame
+		b.BorderSizePixel, b.Parent = 0, body
 		Instance.new("UICorner", b).CornerRadius = UDim.new(0, radius)
+		local st = Instance.new("UIStroke", b)
+		st.Thickness, st.Transparency = 1, 0.45
 		local bPad = Instance.new("UIPadding", b)
-		bPad.PaddingLeft, bPad.PaddingRight = UDim.new(0, 8), UDim.new(0, 8)
-		bPad.PaddingTop, bPad.PaddingBottom = UDim.new(0, 4), UDim.new(0, 4)
-		return b
+		bPad.PaddingLeft, bPad.PaddingRight = UDim.new(0, 10), UDim.new(0, 10)
+		bPad.PaddingTop, bPad.PaddingBottom = UDim.new(0, 5), UDim.new(0, 5)
+		return b, st
 	end
 
-	local loopBtn = makeBtn(3, 32, 12, 7)
-	local actionBtn = makeBtn(4, 44, 14, 8)
+	-- Đã gộp nút Lặp Fight và Bắt đầu chạy thành 1 nút actionBtn
+	local buyLoopBtn, buyLoopStroke = makeBtn(3, 34, 12, 9)
+	local buyOnceBtn, buyOnceStroke = makeBtn(4, 32, 11, 9)
+	local actionBtn, actionStroke = makeBtn(5, 46, 14, 10)
 
-	local function setStatus(t, c) statusLabel.Text = "Trạng thái: " .. t; if c then statusLabel.TextColor3 = c end end
-	local function refreshLoopBtn()
-		loopBtn.Text = isLoopEnabled and ("LẶP LẠI: BẬT (nghỉ " .. loopDelay .. "s)") or "LẶP LẠI: TẮT (chạy 1 lần)"
-		loopBtn.BackgroundColor3 = isLoopEnabled and Color3.fromRGB(34, 94, 72) or Color3.fromRGB(52, 57, 70)
-		loopBtn.TextColor3 = isLoopEnabled and Color3.fromRGB(190, 255, 220) or Color3.fromRGB(205, 212, 225)
+	buyOnceBtn.BackgroundColor3 = C.surfaceAlt
+	buyOnceBtn.TextColor3 = C.text
+	buyOnceBtn.Text = "Mua 1 lượt ngay"
+	buyOnceStroke.Color = C.borderHi
+	buyOnceStroke.Transparency = 0.55
+
+	local function refreshMetrics()
+		cycleLbl.Text = "Vòng: #" .. tostring(currentCycleSession)
+		boughtLbl.Text = "Đã mua: " .. tostring(totalBoughtSession)
 	end
+
+	local function setStatus(t, c)
+		statusLabel.Text = t
+		statusLabel.TextColor3 = c or C.text
+		if isRunning then
+			dot.BackgroundColor3 = C.accent
+		elseif autoBuyLoopEnabled then
+			dot.BackgroundColor3 = C.violet
+		else
+			dot.BackgroundColor3 = C.emerald
+		end
+		refreshMetrics()
+	end
+
+	local function refreshBuyLoopBtn()
+		buyLoopBtn.Text = autoBuyLoopEnabled and ("Auto Buy Loop: Bật (" .. autoBuyLoopInterval .. "s)") or "Auto Buy Loop: Tắt"
+		buyLoopBtn.BackgroundColor3 = autoBuyLoopEnabled and C.violetBg or C.surface
+		buyLoopBtn.TextColor3 = autoBuyLoopEnabled and Color3.fromRGB(221, 214, 254) or C.muted
+		buyLoopStroke.Color = autoBuyLoopEnabled and C.violet or C.border
+	end
+
 	local function setButtonRunning(r)
-		actionBtn.Text = r and "DỪNG LẠI" or "BẮT ĐẦU CHẠY"
-		actionBtn.BackgroundColor3 = r and Color3.fromRGB(220, 68, 68) or Color3.fromRGB(52, 130, 246)
+		actionBtn.Text = r and "DỪNG CHẠY" or ("BẮT ĐẦU CHẠY (Lặp " .. loopDelay .. "s)")
+		actionBtn.BackgroundColor3 = r and C.danger or C.accent
 		actionBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		actionStroke.Color = r and Color3.fromRGB(252, 165, 165) or C.borderHi
+		actionStroke.Transparency = 0.25
+		dot.BackgroundColor3 = r and C.accent or (autoBuyLoopEnabled and C.violet or C.emerald)
 	end
-	refreshLoopBtn(); setButtonRunning(false)
+
+	refreshBuyLoopBtn(); setButtonRunning(false); refreshMetrics()
+
+	local minimized = false
+	minBtn.MouseButton1Click:Connect(function()
+		minimized = not minimized
+		body.Visible = not minimized
+		minBtn.Text = minimized and "+" or "−"
+	end)
+
+	local function startAutoBuyLoop()
+		autoBuyToken += 1
+		local token = autoBuyToken
+		task.spawn(function()
+			local round = 0
+			while autoBuyLoopEnabled and token == autoBuyToken and screenGui.Parent do
+				round += 1
+				local count = buySelectedItems("loop", token, function(msg, col)
+					if not isRunning then setStatus(msg, col) end
+				end)
+				if count > 0 and not isRunning then
+					setStatus(string.format("AutoBuy #%d: +%d", round, count), Color3.fromRGB(167, 243, 208))
+				end
+				local deadline = os.clock() + autoBuyLoopInterval
+				while os.clock() < deadline do
+					if not autoBuyLoopEnabled or token ~= autoBuyToken or not screenGui.Parent then return end
+					task.wait(0.1)
+				end
+			end
+		end)
+	end
 
 	local function runOnce(token: number, cycle: number)
-		setStatus("Vòng #" .. cycle .. " - TP & đi bộ...", Color3.fromRGB(120, 200, 255))
+		currentCycleSession = cycle
+		if autoBuyEachCycle then
+			local count = buySelectedItems("cycle-" .. cycle, autoBuyToken, function(msg, col)
+				setStatus("Vòng #" .. cycle .. " · " .. msg, col)
+			end)
+			print(string.format("[AutoBuy] Vòng #%d mua %d lần", cycle, count))
+		end
+
+		setStatus("Vòng #" .. cycle .. " · TP & đi bộ...", Color3.fromRGB(125, 211, 252))
 		tpToPosition(TARGET_POS); walkToPosition(WALK_POS, 4)
 		if token ~= runToken then return false end
 
-		setStatus("Vòng #" .. cycle .. " - Lặp Prompt mở Fight...", Color3.fromRGB(255, 215, 110))
+		setStatus("Vòng #" .. cycle .. " · Lặp Prompt mở Fight...", C.warn)
 		local fightGui = firePromptUntilFight(100, promptTimeout, token, promptRetryInterval, function(a)
-			setStatus("Vòng #" .. cycle .. " - Prompt lần #" .. a .. "...", Color3.fromRGB(255, 215, 110))
+			setStatus("Vòng #" .. cycle .. " · Prompt #" .. a .. "...", C.warn)
 		end)
 		if token ~= runToken then return false end
-		if not fightGui then setStatus("Vòng #" .. cycle .. " - Không mở được Fight", Color3.fromRGB(255, 130, 130)); return false end
+		if not fightGui then setStatus("Vòng #" .. cycle .. " · Không mở được Fight", C.danger); return false end
 
 		if not waitInterruptible(0.25, token) then return false end
 		clickScale(1850, 475); task.wait(0.15); clickScale(1850, 475); clickScale(1850, 475); task.wait(0.15); clickScale(1850, 475)
 
 		local resultGui = fightGui:FindFirstChild("Result")
 		if not (resultGui and resultGui:IsA("GuiObject")) then
-			warn("Không tìm thấy Result trong Fight"); setStatus("Vòng #" .. cycle .. " - Không thấy Result", Color3.fromRGB(255, 130, 130)); return false
+			warn("Không tìm thấy Result trong Fight"); setStatus("Vòng #" .. cycle .. " · Không thấy Result", C.danger); return false
 		end
 
-		setStatus("Vòng #" .. cycle .. " - Đợi Result...", Color3.fromRGB(255, 215, 110))
-		if not waitForResultVisible(resultGui, 120, token) then setStatus("Vòng #" .. cycle .. " - Hết giờ Result", Color3.fromRGB(255, 130, 130)); return false end
+		setStatus("Vòng #" .. cycle .. " · Đợi Result...", C.warn)
+		if not waitForResultVisible(resultGui, 120, token) then setStatus("Vòng #" .. cycle .. " · Hết giờ Result", C.danger); return false end
 		if token ~= runToken then return false end
 
-		setStatus("Vòng #" .. cycle .. " - Spam Continue...", Color3.fromRGB(255, 180, 100))
-		if not spamContinueUntilResultGone(resultGui, token, 40) then setStatus("Vòng #" .. cycle .. " - Result chưa tắt", Color3.fromRGB(255, 130, 130)); return false end
+		setStatus("Vòng #" .. cycle .. " · Spam Continue...", Color3.fromRGB(251, 191, 36))
+		if not spamContinueUntilResultGone(resultGui, token, 40) then setStatus("Vòng #" .. cycle .. " · Result chưa tắt", C.danger); return false end
 		if token ~= runToken then return false end
 
-		setStatus("Vòng #" .. cycle .. " - Đợi Tower Touch...", Color3.fromRGB(255, 215, 110))
+		setStatus("Vòng #" .. cycle .. " · Đợi Tower Touch...", C.warn)
 		touchNearestTouchInterest(150, 20, token)
 		if token ~= runToken then return false end
 
-		setStatus("Vòng #" .. cycle .. " - Hoàn tất!", Color3.fromRGB(95, 220, 140))
+		setStatus("Vòng #" .. cycle .. " · Hoàn tất", Color3.fromRGB(110, 231, 183))
 		return true
 	end
 
 	local function runFlow()
 		runToken += 1
 		local token, cycle = runToken, 0
-		isRunning = true; setButtonRunning(true)
+		isRunning = true; isLoopEnabled = true; setButtonRunning(true)
 		while token == runToken do
 			cycle += 1
 			local ok, err = pcall(runOnce, token, cycle)
-			if not ok then warn("Lỗi luồng:", err); setStatus("Lỗi vòng #" .. cycle .. ": xem Output", Color3.fromRGB(255, 100, 100)) end
+			if not ok then warn("Lỗi luồng:", err); setStatus("Lỗi vòng #" .. cycle .. " (xem Output)", C.danger) end
 			if token ~= runToken or not isLoopEnabled then break end
-			setStatus("Nghỉ " .. loopDelay .. "s trước vòng #" .. (cycle + 1) .. "...", Color3.fromRGB(185, 200, 230))
+			setStatus("Nghỉ " .. loopDelay .. "s trước vòng #" .. (cycle + 1) .. "...", C.muted)
 			if not waitInterruptible(loopDelay, token) then break end
 		end
 		if token == runToken then isRunning = false; setButtonRunning(false) end
 	end
 
-	loopBtn.MouseButton1Click:Connect(function() isLoopEnabled = not isLoopEnabled; refreshLoopBtn() end)
-	actionBtn.MouseButton1Click:Connect(function()
-		if isRunning then runToken += 1; isRunning = false; setButtonRunning(false); setStatus("Đã dừng", Color3.fromRGB(255, 170, 110))
-		else task.spawn(runFlow) end
+	buyLoopBtn.MouseButton1Click:Connect(function()
+		autoBuyLoopEnabled = not autoBuyLoopEnabled
+		refreshBuyLoopBtn()
+		if autoBuyLoopEnabled then
+			table.clear(lastObservedStock)
+			startAutoBuyLoop()
+		else
+			autoBuyToken += 1
+			if not isRunning then setStatus("AutoBuy Loop đã tắt", C.muted) end
+		end
 	end)
-	closeBtn.MouseButton1Click:Connect(function() runToken += 1; isRunning = false; screenGui:Destroy() end)
+	buyOnceBtn.MouseButton1Click:Connect(function()
+		table.clear(lastObservedStock)
+		task.spawn(function()
+			local count = buySelectedItems("manual-once", autoBuyToken, function(msg, col)
+				setStatus(msg, col)
+			end)
+			setStatus("Mua 1 lượt xong: +" .. count, Color3.fromRGB(167, 243, 208))
+		end)
+	end)
+	actionBtn.MouseButton1Click:Connect(function()
+		if isRunning then
+			runToken += 1; isRunning = false; setButtonRunning(false); setStatus("Đã dừng", C.warn)
+		else
+			task.spawn(runFlow)
+		end
+	end)
+	closeBtn.MouseButton1Click:Connect(function()
+		runToken += 1
+		autoBuyToken += 1
+		autoBuyLoopEnabled = false
+		isRunning = false
+		screenGui:Destroy()
+	end)
+
+	if autoBuyLoopEnabled then
+		startAutoBuyLoop()
+	end
 end
 
 createUi()
+
