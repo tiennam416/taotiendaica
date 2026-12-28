@@ -34,6 +34,10 @@ local lastObservedStock: { [string]: string } = {}
 local totalBoughtSession = 0
 local currentCycleSession = 0
 
+-- ═══════════════════════════════════════════════════════════════
+-- HELPERS: STOCK
+-- ═══════════════════════════════════════════════════════════════
+
 local function normalizeStockText(text: string?): string
 	if type(text) ~= "string" then return "" end
 	return text:gsub("^%s+", ""):gsub("%s+$", ""):lower()
@@ -47,6 +51,33 @@ local function parseStockCount(text: string?): number
 	return tonumber(firstNum) or 0
 end
 
+local function isStockUnlimited(text: string?): boolean
+	if type(text) ~= "string" then return false end
+	local lower = string.lower(text)
+	return lower:find("∞", 1, true) ~= nil
+		or lower:find("unlimited") ~= nil
+		or lower:find("infinit") ~= nil
+		or lower:find("vô hạn") ~= nil
+end
+
+local function isStockEmpty(text: string?): boolean
+	if type(text) ~= "string" or text == "" then return false end
+	if isStockUnlimited(text) then return false end
+	local lower = string.lower(text)
+	if lower:find("sold") or lower:find("hết")
+		or lower:find("empty") or lower:find("none") then
+		return true
+	end
+	if text:find("%d+") then
+		return parseStockCount(text) <= 0
+	end
+	return false  -- không rõ → coi như còn hàng
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- HELPERS: SHOP
+-- ═══════════════════════════════════════════════════════════════
+
 local function getActRemote(): RemoteEvent?
 	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
 	local act = remotes and remotes:FindFirstChild("Act")
@@ -59,19 +90,20 @@ end
 
 local function getShopList(): Instance?
 	local h = hud or PlayerGui:FindFirstChild("Hud")
-	local root = h and h:FindFirstChild("Root")
+	if not h then return nil end
+	local root = h:FindFirstChild("Root")
 	local shop = root and root:FindFirstChild("Shop")
-	local body = shop and shop:FindFirstChild("Body")
-	return body and body:FindFirstChild("List") or nil
-end
-
-local function resolveItemNameFromCrate(crateInstance: Instance): string?
-	if CRATE_ITEM_MAP[crateInstance.Name] then
-		return string.lower(CRATE_ITEM_MAP[crateInstance.Name])
+	if not shop then return nil end
+	local body = shop:FindFirstChild("Body")
+	if body then
+		local list = body:FindFirstChild("List")
+		if list then return list end
+		local scroll = body:FindFirstChildWhichIsA("ScrollingFrame")
+		if scroll then return scroll end
 	end
-	local suffix = crateInstance.Name:match("^Crate_(.+)$")
-	if not suffix or suffix == "" then return nil end
-	return string.lower(suffix)
+	local direct = shop:FindFirstChild("List")
+	if direct then return direct end
+	return shop:FindFirstChildWhichIsA("ScrollingFrame")
 end
 
 local function findCrateAndStock(itemName: string): (Instance?, TextLabel?)
@@ -79,62 +111,87 @@ local function findCrateAndStock(itemName: string): (Instance?, TextLabel?)
 	if not list then return nil, nil end
 	local target = string.lower(itemName)
 	for _, child in ipairs(list:GetChildren()) do
-		if child.Name:match("^Crate_") then
-			local resolved = resolveItemNameFromCrate(child)
-			if resolved == target then
-				local stockLbl = child:FindFirstChild("Stock", true)
-				if stockLbl and stockLbl:IsA("TextLabel") then
-					return child, stockLbl
-				end
-				return child, nil
+		if not child:IsA("GuiObject") then continue end
+		local resolved: string? = nil
+		if CRATE_ITEM_MAP[child.Name] then
+			resolved = string.lower(CRATE_ITEM_MAP[child.Name])
+		else
+			local suffix = child.Name:match("^Crate_(.+)$")
+				or child.Name:match("^Item_(.+)$")
+				or child.Name:match("^Shop_(.+)$")
+			if suffix then
+				resolved = string.lower(suffix)
+			elseif string.lower(child.Name) == target then
+				resolved = target
 			end
+		end
+		if resolved == target then
+			local stockLbl = child:FindFirstChild("Stock", true)
+			if stockLbl and stockLbl:IsA("TextLabel") then
+				return child, stockLbl
+			end
+			return child, nil
 		end
 	end
 	return nil, nil
 end
 
+-- ═══════════════════════════════════════════════════════════════
+-- AUTO BUY CORE
+-- ═══════════════════════════════════════════════════════════════
+
 local function buyItemUntilStockReturns(itemName: string, reason: string?, token: number?, onStatus: ((string, Color3?) -> ())?): number
 	local actRemote = getActRemote()
 	if not actRemote then return 0 end
 
-	local _, stockLbl = findCrateAndStock(itemName)
-	local initialRawText = stockLbl and stockLbl.Text or nil
-	local initialNorm = normalizeStockText(initialRawText)
+	local crate, stockLbl = findCrateAndStock(itemName)
+	if not crate then
+		warn(string.format("[AutoBuy] Không tìm thấy crate '%s' (shop chưa mở?)", itemName))
+		return 0
+	end
 
-	if stockLbl and parseStockCount(initialRawText) <= 0 then
+	local initialRaw = stockLbl and stockLbl.Text or nil
+	local initialNorm = normalizeStockText(initialRaw)
+	local unlimited = isStockUnlimited(initialRaw)
+	local empty = isStockEmpty(initialRaw)
+
+	if empty then
 		lastObservedStock[itemName] = initialNorm
+		print(string.format("[AutoBuy] '%s' đã hết hàng, bỏ qua", itemName))
 		return 0
 	end
 
-	if initialNorm ~= "" and lastObservedStock[itemName] == initialNorm and reason == "loop" then
+	-- Với vòng loop: nếu stock chưa đổi và không phải unlimited → skip
+	if reason == "loop" and not unlimited and initialNorm ~= ""
+		and lastObservedStock[itemName] == initialNorm then
 		return 0
 	end
+
+	-- Chỉ kỳ vọng stock giảm khi có số hữu hạn
+	local expectDecrease = (not unlimited) and (not empty) and (parseStockCount(initialRaw) > 0)
 
 	local bought = 0
-	local sawTextChange = false
+	local sawAnyChange = false
+	local consecutiveNoChange = 0
 	local startClock = os.clock()
 
 	for attempt = 1, maxBuyAttemptsPerItem do
 		if token and token ~= autoBuyToken then break end
 		if os.clock() - startClock >= buyItemTimeout then break end
 
-		_, stockLbl = findCrateAndStock(itemName)
+		crate, stockLbl = findCrateAndStock(itemName)
+		if not crate then
+			warn(string.format("[AutoBuy] '%s' shop đã đóng giữa chừng", itemName))
+			break
+		end
+
 		local currentRaw = stockLbl and stockLbl.Text or nil
 		local currentNorm = normalizeStockText(currentRaw)
 
-		if stockLbl and initialNorm ~= "" then
-			if currentNorm ~= initialNorm then
-				sawTextChange = true
-			elseif sawTextChange then
-				lastObservedStock[itemName] = currentNorm
-				print(string.format("[AutoBuy] '%s' Stock quay lại '%s' sau %d lần -> dừng đợt này", itemName, tostring(currentRaw), bought))
-				break
-			end
-
-			if parseStockCount(currentRaw) <= 0 then
-				lastObservedStock[itemName] = currentNorm
-				break
-			end
+		if isStockEmpty(currentRaw) then
+			lastObservedStock[itemName] = currentNorm
+			print(string.format("[AutoBuy] '%s' hết hàng sau %d lần mua", itemName, bought))
+			break
 		end
 
 		if onStatus then
@@ -144,30 +201,48 @@ local function buyItemUntilStockReturns(itemName: string, reason: string?, token
 		local ok, err = pcall(function()
 			actRemote:FireServer("buy", itemName)
 		end)
-		if ok then
-			bought += 1
-			totalBoughtSession += 1
-			print(string.format("[AutoBuy] FireServer buy '%s' lần %d (%s)", itemName, bought, reason or "manual"))
-		else
-			warn(string.format("[AutoBuy] Lỗi mua '%s': %s", itemName, tostring(err)))
+		if not ok then
+			warn(string.format("[AutoBuy] Lỗi FireServer '%s': %s", itemName, tostring(err)))
 			break
 		end
 
+		bought += 1
+		totalBoughtSession += 1
+		print(string.format("[AutoBuy] buy '%s' lần %d (%s)", itemName, bought, reason or "manual"))
+
+		-- Poll stock trong buyDelay
 		local waitDeadline = os.clock() + buyDelay
+		local detectedChange = false
 		while os.clock() < waitDeadline do
 			if token and token ~= autoBuyToken then return bought end
-			_, stockLbl = findCrateAndStock(itemName)
-			if stockLbl and initialNorm ~= "" then
+			crate, stockLbl = findCrateAndStock(itemName)
+			if stockLbl then
 				local nowNorm = normalizeStockText(stockLbl.Text)
 				if nowNorm ~= initialNorm then
-					sawTextChange = true
-				elseif sawTextChange then
-					lastObservedStock[itemName] = nowNorm
-					print(string.format("[AutoBuy] '%s' Stock quay lại '%s' -> dừng sớm", itemName, stockLbl.Text))
-					return bought
+					sawAnyChange, detectedChange = true, true
+					if isStockEmpty(stockLbl.Text) then
+						lastObservedStock[itemName] = nowNorm
+						print(string.format("[AutoBuy] '%s' hết hàng ngay sau khi mua", itemName))
+						return bought
+					end
 				end
 			end
 			task.wait(math.min(stockPollInterval, math.max(0.02, waitDeadline - os.clock())))
+		end
+
+		if expectDecrease then
+			if detectedChange then
+				consecutiveNoChange = 0
+			else
+				consecutiveNoChange += 1
+				-- Chưa từng thấy đổi + 5 lần liên tiếp không đổi → remote sai format
+				if not sawAnyChange and consecutiveNoChange >= 5 then
+					warn(string.format(
+						"[AutoBuy] '%s': stock không đổi sau %d lần thử. Có thể remote cần args khác (thử 'Crate_%s' hoặc click crate).",
+						itemName, consecutiveNoChange, itemName))
+					break
+				end
+			end
 		end
 	end
 
@@ -175,7 +250,6 @@ local function buyItemUntilStockReturns(itemName: string, reason: string?, token
 	if stockLbl then
 		lastObservedStock[itemName] = normalizeStockText(stockLbl.Text)
 	end
-
 	return bought
 end
 
@@ -195,6 +269,10 @@ local function buySelectedItems(reason: string?, token: number?, onStatus: ((str
 	if not ok then warn("[AutoBuy] Lỗi:", err) end
 	return totalBought
 end
+
+-- ═══════════════════════════════════════════════════════════════
+-- INPUT HELPERS
+-- ═══════════════════════════════════════════════════════════════
 
 local function mouseClick(x, y, hold)
 	vim:SendMouseButtonEvent(x, y, 0, true, game, 0)
@@ -220,6 +298,10 @@ local function clickGui(ui)
 		warn("Không thể lấy tọa độ Absolute của UI này. Hãy chắc chắn game đang CHẠY (Play Mode)!")
 	end
 end
+
+-- ═══════════════════════════════════════════════════════════════
+-- TOWER HELPERS
+-- ═══════════════════════════════════════════════════════════════
 
 local function getFightGui(): GuiObject?
 	local h = hud or PlayerGui:FindFirstChild("Hud")
@@ -377,6 +459,10 @@ local function spamContinueUntilResultGone(resultGui: GuiObject?, token: number?
 	if not resultGui.Visible then print("Result đã tắt sau", attempts, "lần click Continue"); return true end
 	warn("Result vẫn còn hiện sau", attempts, "lần click"); return false
 end
+
+-- ═══════════════════════════════════════════════════════════════
+-- UI
+-- ═══════════════════════════════════════════════════════════════
 
 local function createUi()
 	local parentGui = PlayerGui
@@ -536,7 +622,7 @@ local function createUi()
 	bodyLayout.SortOrder = Enum.SortOrder.LayoutOrder
 	bodyLayout.Padding = UDim.new(0, 9)
 
-	-- Status + Metrics card
+	-- ═══════════════ Status + Metrics card ═══════════════
 	local statusCard = Instance.new("Frame")
 	statusCard.LayoutOrder = 1
 	statusCard.AutomaticSize = Enum.AutomaticSize.Y
@@ -592,7 +678,7 @@ local function createUi()
 	boughtLbl.TextXAlignment = Enum.TextXAlignment.Right
 	boughtLbl.Parent = metricsRow
 
-	-- Item selector card
+	-- ═══════════════ Item selector card (có thu nhỏ/mở rộng) ═══════════════
 	local itemBox = Instance.new("Frame")
 	itemBox.Name, itemBox.LayoutOrder = "ItemSelector", 2
 	itemBox.AutomaticSize = Enum.AutomaticSize.Y
@@ -611,14 +697,15 @@ local function createUi()
 	itemLayout.SortOrder = Enum.SortOrder.LayoutOrder
 	itemLayout.Padding = UDim.new(0, 7)
 
+	-- Header hàng chọn item
 	local topBar = Instance.new("Frame")
 	topBar.LayoutOrder = 1
 	topBar.BackgroundTransparency = 1
-	topBar.Size = UDim2.new(1, 0, 0, 18)
+	topBar.Size = UDim2.new(1, 0, 0, 22)
 	topBar.Parent = itemBox
 
 	local itemHeader = Instance.new("TextLabel")
-	itemHeader.Size = UDim2.new(0.72, 0, 1, 0)
+	itemHeader.Size = UDim2.new(0.55, 0, 1, 0)
 	itemHeader.BackgroundTransparency = 1
 	itemHeader.Text = "AUTO BUY ITEMS"
 	itemHeader.TextColor3 = C.muted
@@ -627,14 +714,28 @@ local function createUi()
 	itemHeader.Parent = topBar
 
 	local toggleAllBtn = Instance.new("TextButton")
-	toggleAllBtn.Size = UDim2.new(0.28, 0, 1, 0)
-	toggleAllBtn.Position = UDim2.fromScale(0.72, 0)
+	toggleAllBtn.Size = UDim2.new(0.28, -3, 1, 0)
+	toggleAllBtn.Position = UDim2.fromScale(0.55, 0)
 	toggleAllBtn.BackgroundColor3 = C.surfaceAlt
 	toggleAllBtn.Text = "Tất cả"
 	toggleAllBtn.TextColor3 = C.text
 	toggleAllBtn.TextSize, toggleAllBtn.Font = 10, Enum.Font.GothamBold
 	toggleAllBtn.BorderSizePixel, toggleAllBtn.Parent = 0, topBar
 	Instance.new("UICorner", toggleAllBtn).CornerRadius = UDim.new(0, 5)
+	local toggleAllStroke = Instance.new("UIStroke", toggleAllBtn)
+	toggleAllStroke.Color, toggleAllStroke.Thickness, toggleAllStroke.Transparency = C.border, 1, 0.55
+
+	local itemMinBtn = Instance.new("TextButton")
+	itemMinBtn.Size = UDim2.new(0.17, -3, 1, 0)
+	itemMinBtn.Position = UDim2.fromScale(0.83, 0)
+	itemMinBtn.BackgroundColor3 = C.surfaceAlt
+	itemMinBtn.Text = "−"
+	itemMinBtn.TextColor3 = C.text
+	itemMinBtn.TextSize, itemMinBtn.Font = 14, Enum.Font.GothamBold
+	itemMinBtn.BorderSizePixel, itemMinBtn.Parent = 0, topBar
+	Instance.new("UICorner", itemMinBtn).CornerRadius = UDim.new(0, 5)
+	local itemMinStroke = Instance.new("UIStroke", itemMinBtn)
+	itemMinStroke.Color, itemMinStroke.Thickness, itemMinStroke.Transparency = C.border, 1, 0.55
 
 	local grid = Instance.new("Frame")
 	grid.LayoutOrder = 2
@@ -647,6 +748,20 @@ local function createUi()
 	uigrid.CellSize = UDim2.new(0.333, -5, 0, 28)
 	uigrid.CellPadding = UDim2.fromOffset(6, 6)
 	uigrid.SortOrder = Enum.SortOrder.LayoutOrder
+
+	local itemsExpanded = true
+	local function refreshItemMinBtn()
+		itemMinBtn.Text = itemsExpanded and "−" or "+"
+		itemMinStroke.Color = itemsExpanded and C.border or C.borderHi
+		itemMinStroke.Transparency = itemsExpanded and 0.55 or 0.25
+		grid.Visible = itemsExpanded
+		itemLayout.Padding = itemsExpanded and UDim.new(0, 7) or UDim.new(0, 0)
+	end
+	itemMinBtn.MouseButton1Click:Connect(function()
+		itemsExpanded = not itemsExpanded
+		refreshItemMinBtn()
+	end)
+	refreshItemMinBtn()
 
 	local itemButtons: { [string]: { btn: TextButton, stroke: UIStroke } } = {}
 	local function refreshItemButtons()
@@ -692,6 +807,7 @@ local function createUi()
 		refreshItemButtons()
 	end)
 
+	-- ═══════════════ Action buttons ═══════════════
 	local function makeBtn(order, minH, ts, radius)
 		local b = Instance.new("TextButton")
 		b.LayoutOrder = order
@@ -709,7 +825,6 @@ local function createUi()
 		return b, st
 	end
 
-	-- Đã gộp nút Lặp Fight và Bắt đầu chạy thành 1 nút actionBtn
 	local buyLoopBtn, buyLoopStroke = makeBtn(3, 34, 12, 9)
 	local buyOnceBtn, buyOnceStroke = makeBtn(4, 32, 11, 9)
 	local actionBtn, actionStroke = makeBtn(5, 46, 14, 10)
@@ -885,4 +1000,3 @@ local function createUi()
 end
 
 createUi()
-
