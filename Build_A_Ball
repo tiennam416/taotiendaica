@@ -3,30 +3,33 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
 local player = Players.LocalPlayer
 local PlayerGui = player:WaitForChild("PlayerGui")
-local hud = PlayerGui:WaitForChild("Hud", 10)
+PlayerGui:WaitForChild("Hud", 10)
 
-local TARGET_POS, WALK_POS = Vector3.new(292, 3, 110), Vector3.new(292, 3, 123)
+local TweenService = game:GetService("TweenService")
+
+-- Cấu hình vào thang máy
+local APPROACH_DISTANCE = 10                 -- TP cách FloorElevator bao nhiêu studs
+local APPROACH_DIR = Vector3.new(0, 0, 1)    -- phía đứng so với thang máy
+local TWEEN_SPEED = 50                   -- studs/giây, càng nhỏ càng chậm
+local ELEVATOR_GAP = 6                 -- TP cách mép thang máy bao nhiêu stud
+local ELEVATOR_DIR: Vector3? = nil     -- hướng cửa, ví dụ Vector3.new(0, 0, 1); nil = tự đoán
+
 local isRunning, isLoopEnabled, loopDelay, promptRetryInterval, promptTimeout, runToken = false, true, 0.4, 0.7, 30, 0
 
 -- Cấu hình Auto Buy
-local BUY_ITEMS = { "axe", "sword", "dagger", "pickaxe", "shield", "bow" }
+local BUY_ITEMS: { string } = {} -- tự điền từ mọi Crate_... trong Shop
 local selectedItems: { [string]: boolean } = {}
-for _, name in ipairs(BUY_ITEMS) do
-	selectedItems[name] = true
-end
+local DEFAULT_SELECTED = true    -- crate mới có được chọn sẵn không
 
-local CRATE_ITEM_MAP = {
-	-- Ví dụ nếu tên crate khác tên item:
-	-- Crate_bow = "bow",
-}
-
-local autoBuyLoopEnabled = true     -- Lặp đi lặp lại auto buy
-local autoBuyLoopInterval = 5.0     -- Thời gian nghỉ giữa các vòng lặp quét mua
-local autoBuyEachCycle = false      -- Đặt true nếu muốn ép mua thêm đầu mỗi vòng runOnce
+local autoBuyLoopEnabled = true
+local autoBuyLoopInterval = 2.0
+local autoBuyEachCycle = false
 local buyDelay = 0.18
 local stockPollInterval = 0.12
-local maxBuyAttemptsPerItem = 25
-local buyItemTimeout = 8
+local stockWaitTimeout = 0.5
+local maxBuyAttemptsPerItem = 100
+local maxNoChangeAttempts = 10
+local buyItemTimeout = 30
 
 local autoBuyToken = 0
 local isAutoBuyingNow = false
@@ -34,222 +37,182 @@ local lastObservedStock: { [string]: string } = {}
 local totalBoughtSession = 0
 local currentCycleSession = 0
 
--- ═══════════════════════════════════════════════════════════════
--- HELPERS: STOCK
--- ═══════════════════════════════════════════════════════════════
+-- ═══════════════ HELPERS: STOCK ═══════════════
 
-local function normalizeStockText(text: string?): string
-	if type(text) ~= "string" then return "" end
-	return text:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+-- Chỉ nhận dạng "X1", "x2 Stock", "Stock: x15"... Còn lại = 0 (không mua)
+local function getStockCount(label: TextLabel?): number
+	if not label then return 0 end
+	return tonumber(label.ContentText:match("%f[%a][xX]%s*(%d+)")) or 0
 end
 
-local function parseStockCount(text: string?): number
-	if type(text) ~= "string" then return 0 end
-	local afterX = text:match("[xX]%s*(%d+)")
-	if afterX then return tonumber(afterX) or 0 end
-	local firstNum = text:match("(%d+)")
-	return tonumber(firstNum) or 0
-end
-
-local function isStockUnlimited(text: string?): boolean
-	if type(text) ~= "string" then return false end
-	local lower = string.lower(text)
-	return lower:find("∞", 1, true) ~= nil
-		or lower:find("unlimited") ~= nil
-		or lower:find("infinit") ~= nil
-		or lower:find("vô hạn") ~= nil
-end
-
-local function isStockEmpty(text: string?): boolean
-	if type(text) ~= "string" or text == "" then return false end
-	if isStockUnlimited(text) then return false end
-	local lower = string.lower(text)
-	if lower:find("sold") or lower:find("hết")
-		or lower:find("empty") or lower:find("none") then
-		return true
-	end
-	if text:find("%d+") then
-		return parseStockCount(text) <= 0
-	end
-	return false  -- không rõ → coi như còn hàng
-end
-
--- ═══════════════════════════════════════════════════════════════
--- HELPERS: SHOP
--- ═══════════════════════════════════════════════════════════════
+-- ═══════════════ HELPERS: SHOP ═══════════════
 
 local function getActRemote(): RemoteEvent?
 	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
 	local act = remotes and remotes:FindFirstChild("Act")
-	if act and act:IsA("RemoteEvent") then
-		return act
-	end
+	if act and act:IsA("RemoteEvent") then return act end
 	warn("Không tìm thấy ReplicatedStorage.Remotes.Act")
 	return nil
 end
 
-local function getShopList(): Instance?
-	local h = hud or PlayerGui:FindFirstChild("Hud")
-	if not h then return nil end
-	local root = h:FindFirstChild("Root")
-	local shop = root and root:FindFirstChild("Shop")
-	if not shop then return nil end
-	local body = shop:FindFirstChild("Body")
-	if body then
-		local list = body:FindFirstChild("List")
-		if list then return list end
-		local scroll = body:FindFirstChildWhichIsA("ScrollingFrame")
-		if scroll then return scroll end
+local function getShop(): Instance?
+	local h = PlayerGui:FindFirstChild("Hud")
+	local root = h and h:FindFirstChild("Root")
+	return root and root:FindFirstChild("Shop")
+end
+
+-- Tất cả GuiObject tên Crate_... nằm trong Shop (ở bất kỳ cấp nào)
+local function getCrates(): { GuiObject }
+	local crates = {}
+	local shop = getShop()
+	if not shop then return crates end
+	for _, d in ipairs(shop:GetDescendants()) do
+		if d:IsA("GuiObject") and d.Name:match("^Crate_.+") then
+			table.insert(crates, d)
+		end
 	end
-	local direct = shop:FindFirstChild("List")
-	if direct then return direct end
-	return shop:FindFirstChildWhichIsA("ScrollingFrame")
+	table.sort(crates, function(a, b)
+		if a.LayoutOrder ~= b.LayoutOrder then return a.LayoutOrder < b.LayoutOrder end
+		return a.Name < b.Name
+	end)
+	return crates
+end
+
+local function getItemName(crate: Instance): string
+	return (crate.Name:gsub("^Crate_", ""))
+end
+
+local function syncShopItems(): boolean
+	local names, seen = {}, {}
+	for _, crate in ipairs(getCrates()) do
+		local name = getItemName(crate)
+		if not seen[name] then
+			seen[name] = true
+			table.insert(names, name)
+		end
+	end
+
+	if #names == 0 or table.concat(names, "|") == table.concat(BUY_ITEMS, "|") then
+		return false
+	end
+
+	table.clear(BUY_ITEMS)
+	for _, name in ipairs(names) do
+		table.insert(BUY_ITEMS, name)
+		if selectedItems[name] == nil then
+			selectedItems[name] = DEFAULT_SELECTED
+		end
+	end
+	return true
 end
 
 local function findCrateAndStock(itemName: string): (Instance?, TextLabel?)
-	local list = getShopList()
-	if not list then return nil, nil end
-	local target = string.lower(itemName)
-	for _, child in ipairs(list:GetChildren()) do
-		if not child:IsA("GuiObject") then continue end
-		local resolved: string? = nil
-		if CRATE_ITEM_MAP[child.Name] then
-			resolved = string.lower(CRATE_ITEM_MAP[child.Name])
-		else
-			local suffix = child.Name:match("^Crate_(.+)$")
-				or child.Name:match("^Item_(.+)$")
-				or child.Name:match("^Shop_(.+)$")
-			if suffix then
-				resolved = string.lower(suffix)
-			elseif string.lower(child.Name) == target then
-				resolved = target
-			end
-		end
-		if resolved == target then
-			local stockLbl = child:FindFirstChild("Stock", true)
+	for _, crate in ipairs(getCrates()) do
+		if getItemName(crate) == itemName then
+			local stockLbl = crate:FindFirstChild("Stock", true)
 			if stockLbl and stockLbl:IsA("TextLabel") then
-				return child, stockLbl
+				return crate, stockLbl
 			end
-			return child, nil
+			return crate, nil
 		end
 	end
 	return nil, nil
 end
 
--- ═══════════════════════════════════════════════════════════════
--- AUTO BUY CORE
--- ═══════════════════════════════════════════════════════════════
+-- Crate đã chạm daily limit? (chỉ xét chữ đang hiển thị trên crate)
+local function isShown(obj: Instance, crate: Instance): boolean
+	local node: Instance? = obj
+	while node and node ~= crate do
+		if node:IsA("GuiObject") and not node.Visible then return false end
+		node = node.Parent
+	end
+	return true
+end
+
+local function isDailyLimit(crate: Instance): boolean
+	for _, d in ipairs(crate:GetDescendants()) do
+		if (d:IsA("TextLabel") or d:IsA("TextButton")) and isShown(d, crate) then
+			local text = string.lower(d.ContentText)
+			if text:find("daily") or text:find("limit") or text:find("giới hạn") then
+				local used, max = text:match("(%d+)%s*/%s*(%d+)")
+				if used then
+					if tonumber(used) >= tonumber(max) then return true end
+				elseif text:find("reach") or text:find("đạt") or text:find("hết")
+					or text:match("limit%s*!*$") or text:match("left%D*0%f[%D]")
+					or text:match("%f[%d]0%s*left") then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+-- ═══════════════ AUTO BUY CORE ═══════════════
 
 local function buyItemUntilStockReturns(itemName: string, reason: string?, token: number?, onStatus: ((string, Color3?) -> ())?): number
 	local actRemote = getActRemote()
 	if not actRemote then return 0 end
 
-	local crate, stockLbl = findCrateAndStock(itemName)
-	if not crate then
-		warn(string.format("[AutoBuy] Không tìm thấy crate '%s' (shop chưa mở?)", itemName))
-		return 0
-	end
-
-	local initialRaw = stockLbl and stockLbl.Text or nil
-	local initialNorm = normalizeStockText(initialRaw)
-	local unlimited = isStockUnlimited(initialRaw)
-	local empty = isStockEmpty(initialRaw)
-
-	if empty then
-		lastObservedStock[itemName] = initialNorm
-		print(string.format("[AutoBuy] '%s' đã hết hàng, bỏ qua", itemName))
-		return 0
-	end
-
-	-- Với vòng loop: nếu stock chưa đổi và không phải unlimited → skip
-	if reason == "loop" and not unlimited and initialNorm ~= ""
-		and lastObservedStock[itemName] == initialNorm then
-		return 0
-	end
-
-	-- Chỉ kỳ vọng stock giảm khi có số hữu hạn
-	local expectDecrease = (not unlimited) and (not empty) and (parseStockCount(initialRaw) > 0)
-
-	local bought = 0
-	local sawAnyChange = false
-	local consecutiveNoChange = 0
+	local bought, failed = 0, 0
 	local startClock = os.clock()
 
 	for attempt = 1, maxBuyAttemptsPerItem do
 		if token and token ~= autoBuyToken then break end
 		if os.clock() - startClock >= buyItemTimeout then break end
 
-		crate, stockLbl = findCrateAndStock(itemName)
-		if not crate then
-			warn(string.format("[AutoBuy] '%s' shop đã đóng giữa chừng", itemName))
+		local crate, stockLbl = findCrateAndStock(itemName)
+		if not crate then break end
+		if isDailyLimit(crate) then
+			lastObservedStock[itemName] = nil
 			break
 		end
 
-		local currentRaw = stockLbl and stockLbl.Text or nil
-		local currentNorm = normalizeStockText(currentRaw)
-
-		if isStockEmpty(currentRaw) then
-			lastObservedStock[itemName] = currentNorm
-			print(string.format("[AutoBuy] '%s' hết hàng sau %d lần mua", itemName, bought))
+		local before = getStockCount(stockLbl)
+		if before < 1 then -- không phải X1..Xn thì không mua
+			lastObservedStock[itemName] = nil
 			break
 		end
+		-- Lần trước mua không được ở đúng mức stock này thì chờ stock đổi
+		if reason == "loop" and lastObservedStock[itemName] == tostring(before) then break end
 
 		if onStatus then
-			onStatus(string.format("Mua %s (#%d)...", itemName, attempt), Color3.fromRGB(125, 211, 252))
+			onStatus(string.format("Mua %s (còn x%d)...", itemName, before), Color3.fromRGB(125, 211, 252))
 		end
 
-		local ok, err = pcall(function()
-			actRemote:FireServer("buy", itemName)
-		end)
+		local ok, err = pcall(function() actRemote:FireServer("buy", itemName) end)
 		if not ok then
 			warn(string.format("[AutoBuy] Lỗi FireServer '%s': %s", itemName, tostring(err)))
 			break
 		end
+		task.wait(buyDelay)
 
-		bought += 1
-		totalBoughtSession += 1
-		print(string.format("[AutoBuy] buy '%s' lần %d (%s)", itemName, bought, reason or "manual"))
+		-- Đợi stock giảm rồi mới gửi lệnh tiếp
+		local deadline = os.clock() + stockWaitTimeout
+		local after = before
+		repeat
+			local _, lbl = findCrateAndStock(itemName)
+			after = getStockCount(lbl)
+			if after < before then break end
+			task.wait(stockPollInterval)
+		until os.clock() >= deadline
 
-		-- Poll stock trong buyDelay
-		local waitDeadline = os.clock() + buyDelay
-		local detectedChange = false
-		while os.clock() < waitDeadline do
-			if token and token ~= autoBuyToken then return bought end
-			crate, stockLbl = findCrateAndStock(itemName)
-			if stockLbl then
-				local nowNorm = normalizeStockText(stockLbl.Text)
-				if nowNorm ~= initialNorm then
-					sawAnyChange, detectedChange = true, true
-					if isStockEmpty(stockLbl.Text) then
-						lastObservedStock[itemName] = nowNorm
-						print(string.format("[AutoBuy] '%s' hết hàng ngay sau khi mua", itemName))
-						return bought
-					end
-				end
-			end
-			task.wait(math.min(stockPollInterval, math.max(0.02, waitDeadline - os.clock())))
-		end
-
-		if expectDecrease then
-			if detectedChange then
-				consecutiveNoChange = 0
-			else
-				consecutiveNoChange += 1
-				-- Chưa từng thấy đổi + 5 lần liên tiếp không đổi → remote sai format
-				if not sawAnyChange and consecutiveNoChange >= 5 then
-					warn(string.format(
-						"[AutoBuy] '%s': stock không đổi sau %d lần thử. Có thể remote cần args khác (thử 'Crate_%s' hoặc click crate).",
-						itemName, consecutiveNoChange, itemName))
-					break
-				end
+		if after < before then
+			failed = 0
+			bought += 1
+			totalBoughtSession += 1
+			lastObservedStock[itemName] = nil
+			print(string.format("[AutoBuy] đã mua '%s' (còn x%d)", itemName, after))
+		else
+			failed += 1
+			if failed >= maxNoChangeAttempts then
+				lastObservedStock[itemName] = tostring(before)
+				warn(string.format("[AutoBuy] '%s': thử %d lần mà stock không giảm", itemName, failed))
+				break
 			end
 		end
 	end
 
-	_, stockLbl = findCrateAndStock(itemName)
-	if stockLbl then
-		lastObservedStock[itemName] = normalizeStockText(stockLbl.Text)
-	end
 	return bought
 end
 
@@ -258,7 +221,7 @@ local function buySelectedItems(reason: string?, token: number?, onStatus: ((str
 	isAutoBuyingNow = true
 	local totalBought = 0
 	local ok, err = pcall(function()
-		for _, itemName in ipairs(BUY_ITEMS) do
+		for _, itemName in ipairs(table.clone(BUY_ITEMS)) do
 			if token and token ~= autoBuyToken then break end
 			if selectedItems[itemName] then
 				totalBought += buyItemUntilStockReturns(itemName, reason, token, onStatus)
@@ -270,9 +233,7 @@ local function buySelectedItems(reason: string?, token: number?, onStatus: ((str
 	return totalBought
 end
 
--- ═══════════════════════════════════════════════════════════════
--- INPUT HELPERS
--- ═══════════════════════════════════════════════════════════════
+-- ═══════════════ INPUT HELPERS ═══════════════
 
 local function mouseClick(x, y, hold)
 	vim:SendMouseButtonEvent(x, y, 0, true, game, 0)
@@ -286,25 +247,19 @@ local function clickScale(px, py)
 end
 
 local function clickGui(ui)
-	if not (ui and ui:IsA("GuiObject")) then return warn("Đối tượng truyền vào không phải là một UI hợp lệ (GuiObject)!") end
+	if not (ui and ui:IsA("GuiObject")) then return warn("Đối tượng truyền vào không phải là GuiObject!") end
 	local inset = Vector2.zero
 	pcall(function() inset = GuiService:GetGuiInset() end)
 	local pos, size = ui.AbsolutePosition, ui.AbsoluteSize
-	if pos and size then
-		local cx, cy = pos.X + size.X / 2 + inset.X, pos.Y + size.Y / 2 + inset.Y
-		mouseClick(cx, cy, 0.05)
-		print("Đã click tự động vào [" .. ui.Name .. "] tại tọa độ:", cx, cy)
-	else
-		warn("Không thể lấy tọa độ Absolute của UI này. Hãy chắc chắn game đang CHẠY (Play Mode)!")
-	end
+	local cx, cy = pos.X + size.X / 2 + inset.X, pos.Y + size.Y / 2 + inset.Y
+	mouseClick(cx, cy, 0.05)
+	print("Đã click tự động vào [" .. ui.Name .. "] tại tọa độ:", cx, cy)
 end
 
--- ═══════════════════════════════════════════════════════════════
--- TOWER HELPERS
--- ═══════════════════════════════════════════════════════════════
+-- ═══════════════ TOWER HELPERS ═══════════════
 
 local function getFightGui(): GuiObject?
-	local h = hud or PlayerGui:FindFirstChild("Hud")
+	local h = PlayerGui:FindFirstChild("Hud")
 	local fight = h and h:FindFirstChild("Root") and h.Root:FindFirstChild("Fight")
 	return (fight and fight:IsA("GuiObject") and fight.Visible) and fight or nil
 end
@@ -328,13 +283,6 @@ local function findNearestTowerDesc(predicate: (Instance) -> Vector3?, maxDist: 
 	return best, bestDist
 end
 
-local function findNearestTowerTouchInterest(maxDist: number?): (BasePart?, number?)
-	local part, dist = findNearestTowerDesc(function(d)
-		return (d:IsA("TouchTransmitter") and d.Parent and d.Parent:IsA("BasePart")) and d.Parent.Position or nil
-	end, maxDist)
-	return part :: BasePart?, dist
-end
-
 local function findNearestTowerProximityPrompt(maxDist: number?): (ProximityPrompt?, number?)
 	local prompt, dist = findNearestTowerDesc(function(d)
 		if not (d:IsA("ProximityPrompt") and d.Enabled and d.Parent) then return nil end
@@ -353,43 +301,19 @@ local function waitInterruptible(sec: number, token: number?): boolean
 	return true
 end
 
-local function touchNearestTouchInterest(maxDist: number?, timeout: number?, token: number?)
-	local root = getRoot()
-	if not root then return warn("Không tìm thấy HumanoidRootPart") end
-	local deadline, part, dist = os.clock() + (timeout or 15)
-	repeat
-		if token and token ~= runToken then return end
-		part, dist = findNearestTowerTouchInterest(maxDist)
-		if part then break end
-		task.wait(0.15)
-	until os.clock() >= deadline
-	if not part then return warn("Hết thời gian chờ hoặc không có TouchInterest nào trong workspace.Tower") end
-
-	local fireTouch = rawget(_G, "firetouchinterest") or (getfenv and getfenv().firetouchinterest)
-	if type(fireTouch) == "function" then
-		pcall(fireTouch, part, root, 0); task.wait(0.05); pcall(fireTouch, part, root, 1)
-		print("firetouchinterest (Tower) ->", part:GetFullName(), math.floor(dist or 0))
-	else
-		local old = root.CFrame; root.CFrame = part.CFrame; task.wait(0.1); root.CFrame = old
-		print("Fallback chạm (Tower) ->", part:GetFullName())
-	end
-end
-
 local function firePromptDirect(prompt: ProximityPrompt)
 	local firePrompt = rawget(_G, "fireproximityprompt") or (getfenv and getfenv().fireproximityprompt)
 	if type(firePrompt) == "function" then
 		pcall(firePrompt, prompt)
-		print("fireproximityprompt ->", prompt:GetFullName())
 	else
 		pcall(function() prompt:InputHoldBegin(); task.wait(math.max(prompt.HoldDuration, 0.05)); prompt:InputHoldEnd() end)
-		print("Fallback ProximityPrompt ->", prompt:GetFullName())
 	end
 end
 
 local function firePromptUntilFight(maxDist: number?, timeout: number?, token: number?, interval: number?, onAttempt: ((number) -> ())?): GuiObject?
+	local deadline, step, attempts = os.clock() + (timeout or promptTimeout), interval or promptRetryInterval, 0
 	local existing = getFightGui()
 	if existing then return existing end
-	local deadline, step, attempts = os.clock() + (timeout or promptTimeout), interval or promptRetryInterval, 0
 	while os.clock() < deadline do
 		if token and token ~= runToken then return nil end
 		existing = getFightGui(); if existing then return existing end
@@ -404,37 +328,69 @@ local function firePromptUntilFight(maxDist: number?, timeout: number?, token: n
 		while os.clock() < poll do
 			if token and token ~= runToken then return nil end
 			local f = getFightGui()
-			if f then print("Đã phát hiện Fight GUI hiện lên (sau", attempts, "lần firePrompt)"); return f end
+			if f then return f end
 			task.wait(0.1)
 		end
 	end
 	warn("Hết thời gian lặp firePrompt mà Fight chưa hiện lên")
+	return nil
 end
 
-local function tpToPosition(targetPos: Vector3)
+local function approachElevator(token: number?): boolean
+	local tower = workspace:FindFirstChild("Tower") or workspace:WaitForChild("Tower", 10)
+	local elevator = tower and (tower:FindFirstChild("FloorElevator") or tower:WaitForChild("FloorElevator", 10))
+	if not elevator then
+		warn("Không tìm thấy workspace.Tower.FloorElevator")
+		return false
+	end
+
+	local target: Vector3
+	if elevator:IsA("Model") or elevator:IsA("BasePart") then
+		target = elevator:GetPivot().Position
+	else
+		local part = elevator:FindFirstChildWhichIsA("BasePart", true)
+		if not part then return false end
+		target = part.Position
+	end
+
 	local char = player.Character or player.CharacterAdded:Wait()
 	local root = char:WaitForChild("HumanoidRootPart", 10) :: BasePart?
-	if not root then return warn("Không tìm thấy HumanoidRootPart để TP") end
-	root.Anchored, root.AssemblyLinearVelocity, root.AssemblyAngularVelocity = false, Vector3.zero, Vector3.zero
-	local cf = CFrame.lookAt(targetPos + Vector3.new(0, 2.5, 0), Vector3.new(WALK_POS.X, targetPos.Y + 2.5, WALK_POS.Z))
-	if char.PrimaryPart then char:PivotTo(cf) else root.CFrame = cf end
-	print("Đã TP tới:", targetPos.X, targetPos.Y, targetPos.Z)
-end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if not (root and hum) then return false end
 
-local function walkToPosition(targetPos: Vector3, timeout: number?)
-	local char = player.Character or player.CharacterAdded:Wait()
-	local root, hum = char:WaitForChild("HumanoidRootPart", 10) :: BasePart?, char:FindFirstChildOfClass("Humanoid")
-	if not (root and hum) then return warn("Không tìm thấy Humanoid hoặc HumanoidRootPart để đi bộ") end
-	hum.WalkSpeed = math.max(hum.WalkSpeed, 16)
-	hum:MoveTo(targetPos)
-	local deadline, reached = os.clock() + (timeout or 4), false
-	local conn = hum.MoveToFinished:Connect(function(ok) reached = ok end)
-	while os.clock() < deadline do
-		if reached or (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(targetPos.X, 0, targetPos.Z)).Magnitude <= 1.2 then break end
+	local start = target + APPROACH_DIR.Unit * APPROACH_DISTANCE
+
+	-- Dò mặt sàn để không bị kẹt hoặc lơ lửng
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { char }
+	local hit = workspace:Raycast(start + Vector3.new(0, 5, 0), Vector3.new(0, -50, 0), params)
+	local y = hit and (hit.Position.Y + hum.HipHeight + root.Size.Y / 2) or (target.Y + 3)
+
+	local from = Vector3.new(start.X, y, start.Z)
+	local to = Vector3.new(target.X, y, target.Z)
+	local look = to - from
+
+	root.AssemblyLinearVelocity, root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+	root.CFrame = CFrame.lookAt(from, to)
+	if not waitInterruptible(0.3, token) then return false end
+
+	root.Anchored = true
+	local tween = TweenService:Create(root, TweenInfo.new(look.Magnitude / TWEEN_SPEED, Enum.EasingStyle.Linear), {
+		CFrame = CFrame.lookAt(to, to + look),
+	})
+	tween:Play()
+
+	while tween.PlaybackState ~= Enum.PlaybackState.Completed do
+		if (token and token ~= runToken) or not root.Parent then
+			tween:Cancel()
+			break
+		end
 		task.wait(0.05)
 	end
-	conn:Disconnect()
-	print("Đã đi bộ tới:", targetPos.X, targetPos.Y, targetPos.Z)
+
+	if root.Parent then root.Anchored = false end
+	return not token or token == runToken
 end
 
 local function waitForResultVisible(resultGui: GuiObject?, timeout: number?, token: number?): boolean
@@ -453,16 +409,13 @@ local function spamContinueUntilResultGone(resultGui: GuiObject?, token: number?
 	while resultGui.Visible and attempts < limit do
 		if token and token ~= runToken then return false end
 		local btn = resultGui:FindFirstChild("Continue")
-		if btn and btn:IsA("GuiObject") then clickGui(btn); print("Click Continue lần", attempts + 1) else clickScale(1010, 475) end
+		if btn and btn:IsA("GuiObject") then clickGui(btn) else clickScale(1010, 475) end
 		attempts += 1; task.wait(0.25)
 	end
-	if not resultGui.Visible then print("Result đã tắt sau", attempts, "lần click Continue"); return true end
-	warn("Result vẫn còn hiện sau", attempts, "lần click"); return false
+	return not resultGui.Visible
 end
 
--- ═══════════════════════════════════════════════════════════════
--- UI
--- ═══════════════════════════════════════════════════════════════
+-- ═══════════════ UI ═══════════════
 
 local function createUi()
 	local parentGui = PlayerGui
@@ -478,7 +431,6 @@ local function createUi()
 		text = Color3.fromRGB(241, 245, 249),
 		muted = Color3.fromRGB(148, 163, 184),
 		accent = Color3.fromRGB(59, 130, 246),
-		accentHover = Color3.fromRGB(37, 99, 235),
 		emerald = Color3.fromRGB(16, 185, 129),
 		emeraldBg = Color3.fromRGB(16, 63, 52),
 		violet = Color3.fromRGB(139, 92, 246),
@@ -487,8 +439,74 @@ local function createUi()
 		warn = Color3.fromRGB(245, 158, 11),
 	}
 
+	local function corner(obj, r)
+		Instance.new("UICorner", obj).CornerRadius = UDim.new(0, r)
+	end
+
+	local function addStroke(obj, color, transparency)
+		local s = Instance.new("UIStroke", obj)
+		s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		s.Color, s.Thickness, s.Transparency = color, 1, transparency
+		return s
+	end
+
+	local function addPadding(obj, top, bottom, side)
+		local p = Instance.new("UIPadding", obj)
+		p.PaddingTop, p.PaddingBottom = UDim.new(0, top), UDim.new(0, bottom)
+		p.PaddingLeft, p.PaddingRight = UDim.new(0, side), UDim.new(0, side)
+	end
+
+	local function addList(obj, gap)
+		local l = Instance.new("UIListLayout", obj)
+		l.SortOrder = Enum.SortOrder.LayoutOrder
+		l.Padding = UDim.new(0, gap)
+		return l
+	end
+
+	local function makeFrame(parent, order, height, auto)
+		local f = Instance.new("Frame")
+		f.LayoutOrder = order
+		f.Size = UDim2.new(1, 0, 0, height)
+		if auto then f.AutomaticSize = Enum.AutomaticSize.Y end
+		f.BackgroundTransparency = 1
+		f.BorderSizePixel = 0
+		f.Parent = parent
+		return f
+	end
+
+	local function makeCard(parent, order)
+		local f = makeFrame(parent, order, 0, true)
+		f.BackgroundTransparency = 0
+		f.BackgroundColor3 = C.surface
+		corner(f, 10)
+		addStroke(f, C.border, 0.45)
+		addPadding(f, 8, 9, 10)
+		return f
+	end
+
+	local function makeLabel(parent, text, size, color, align)
+		local l = Instance.new("TextLabel")
+		l.BackgroundTransparency = 1
+		l.Text, l.TextSize, l.Font = text, size, Enum.Font.GothamBold
+		l.TextColor3 = color
+		l.TextXAlignment = align or Enum.TextXAlignment.Left
+		l.Parent = parent
+		return l
+	end
+
+	local function makeButton(parent, text, size)
+		local b = Instance.new("TextButton")
+		b.Text, b.TextSize, b.Font = text, size, Enum.Font.GothamBold
+		b.BackgroundColor3, b.TextColor3 = C.surfaceAlt, C.text
+		b.BorderSizePixel = 0
+		b.Parent = parent
+		corner(b, 7)
+		return b
+	end
+
 	local screenGui = Instance.new("ScreenGui")
-	screenGui.Name, screenGui.ResetOnSpawn, screenGui.ZIndexBehavior, screenGui.Parent = "AutoFightPanel", false, Enum.ZIndexBehavior.Sibling, parentGui
+	screenGui.Name, screenGui.ResetOnSpawn, screenGui.ZIndexBehavior = "AutoFightPanel", false, Enum.ZIndexBehavior.Sibling
+	screenGui.Parent = parentGui
 
 	local frame = Instance.new("Frame")
 	frame.AutomaticSize = Enum.AutomaticSize.Y
@@ -496,101 +514,49 @@ local function createUi()
 	frame.Position = UDim2.new(0.5, -158, 0.13, 0)
 	frame.BackgroundColor3 = C.bg
 	frame.BorderSizePixel, frame.Active, frame.Parent = 0, true, screenGui
-	Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 14)
-
-	local stroke = Instance.new("UIStroke", frame)
-	stroke.Color, stroke.Thickness, stroke.Transparency = C.border, 1.2, 0.15
-
-	local pad = Instance.new("UIPadding", frame)
-	pad.PaddingTop, pad.PaddingBottom = UDim.new(0, 12), UDim.new(0, 14)
-	pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 14), UDim.new(0, 14)
-
-	local layout = Instance.new("UIListLayout", frame)
-	layout.SortOrder = Enum.SortOrder.LayoutOrder
-	layout.Padding = UDim.new(0, 10)
+	corner(frame, 14)
+	addStroke(frame, C.border, 0.15)
+	addPadding(frame, 12, 14, 14)
+	addList(frame, 10)
 
 	local uiScale = Instance.new("UIScale", frame)
-	local sizeConstraint = Instance.new("UISizeConstraint", frame)
-	sizeConstraint.MinSize = Vector2.new(250, 0)
-	sizeConstraint.MaxSize = Vector2.new(460, 920)
-
 	local function updateScale()
 		local cam = workspace.CurrentCamera
 		if not cam then return end
 		local vp = cam.ViewportSize
-		local ratio = math.min(vp.X / 1280, vp.Y / 720)
-		uiScale.Scale = math.clamp(ratio, 0.78, 1.3)
+		uiScale.Scale = math.clamp(math.min(vp.X / 1280, vp.Y / 720), 0.78, 1.3)
 	end
 	updateScale()
-	local camConn
-	if workspace.CurrentCamera then
-		camConn = workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(updateScale)
-	end
-	screenGui.Destroying:Connect(function()
-		if camConn then camConn:Disconnect() end
-	end)
+	local camConn = workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(updateScale)
 
-	-- Header + kéo thả mượt
-	local header = Instance.new("Frame")
-	header.Name, header.LayoutOrder, header.BackgroundTransparency = "Header", 1, 1
-	header.Size = UDim2.new(1, 0, 0, 32)
-	header.Parent = frame
+	-- Header + kéo thả
+	local header = makeFrame(frame, 1, 32)
 
 	local dot = Instance.new("Frame")
 	dot.Size = UDim2.fromOffset(9, 9)
 	dot.Position = UDim2.new(0, 0, 0.5, -4)
 	dot.BackgroundColor3 = C.emerald
 	dot.BorderSizePixel, dot.Parent = 0, header
-	Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
+	corner(dot, 9)
 
-	local titleWrap = Instance.new("Frame")
-	titleWrap.BackgroundTransparency = 1
-	titleWrap.Position = UDim2.fromOffset(16, 0)
-	titleWrap.Size = UDim2.new(1, -80, 1, 0)
-	titleWrap.Parent = header
+	local titleLabel = makeLabel(header, "Auto Fight Runner", 15, C.text)
+	titleLabel.Position = UDim2.fromOffset(16, 0)
+	titleLabel.Size = UDim2.new(1, -80, 0, 18)
 
-	local titleLabel = Instance.new("TextLabel")
-	titleLabel.Size = UDim2.new(1, 0, 0, 18)
-	titleLabel.BackgroundTransparency = 1
-	titleLabel.Text = "Auto Fight Runner"
-	titleLabel.TextColor3 = C.text
-	titleLabel.TextSize, titleLabel.Font = 15, Enum.Font.GothamBold
-	titleLabel.TextXAlignment, titleLabel.TextTruncate = Enum.TextXAlignment.Left, Enum.TextTruncate.AtEnd
-	titleLabel.Parent = titleWrap
+	local subLabel = makeLabel(header, "Tower & Shop Automation", 10, C.muted)
+	subLabel.Position = UDim2.fromOffset(16, 17)
+	subLabel.Size = UDim2.new(1, -80, 0, 14)
 
-	local subLabel = Instance.new("TextLabel")
-	subLabel.Size = UDim2.new(1, 0, 0, 14)
-	subLabel.Position = UDim2.fromOffset(0, 17)
-	subLabel.BackgroundTransparency = 1
-	subLabel.Text = "Tower & Shop Automation"
-	subLabel.TextColor3 = C.muted
-	subLabel.TextSize, subLabel.Font = 10, Enum.Font.GothamMedium
-	subLabel.TextXAlignment = Enum.TextXAlignment.Left
-	subLabel.Parent = titleWrap
+	local minBtn = makeButton(header, "−", 13)
+	minBtn.Size, minBtn.Position = UDim2.fromOffset(26, 26), UDim2.new(1, -56, 0.5, -13)
+	local closeBtn = makeButton(header, "×", 13)
+	closeBtn.Size, closeBtn.Position = UDim2.fromOffset(26, 26), UDim2.new(1, -26, 0.5, -13)
+	closeBtn.BackgroundColor3 = Color3.fromRGB(69, 26, 36)
 
-	local function makeMiniBtn(text, offsetX, bgCol)
-		local b = Instance.new("TextButton")
-		b.Size = UDim2.fromOffset(26, 26)
-		b.Position = UDim2.new(1, offsetX, 0.5, -13)
-		b.Text, b.TextSize, b.Font = text, 13, Enum.Font.GothamBold
-		b.BackgroundColor3, b.TextColor3 = bgCol, C.text
-		b.BorderSizePixel, b.Parent = 0, header
-		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
-		local s = Instance.new("UIStroke", b)
-		s.Color, s.Thickness, s.Transparency = C.border, 1, 0.35
-		return b
-	end
-
-	local minBtn = makeMiniBtn("−", -56, C.surfaceAlt)
-	local closeBtn = makeMiniBtn("×", -26, Color3.fromRGB(69, 26, 36))
-
-	-- Dragging
 	local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
 	header.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			dragging = true
-			dragStart = input.Position
-			startPos = frame.Position
+			dragging, dragStart, startPos = true, input.Position, frame.Position
 			input.Changed:Connect(function()
 				if input.UserInputState == Enum.UserInputState.End then dragging = false end
 			end)
@@ -602,198 +568,108 @@ local function createUi()
 		end
 	end)
 	local dragConn = UserInputService.InputChanged:Connect(function(input)
-		if dragging and input == dragInput and dragStart and startPos then
+		if dragging and input == dragInput then
 			local delta = input.Position - dragStart
 			frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
 		end
 	end)
 	screenGui.Destroying:Connect(function()
-		if dragConn then dragConn:Disconnect() end
+		camConn:Disconnect()
+		dragConn:Disconnect()
 	end)
 
-	local body = Instance.new("Frame")
-	body.Name, body.LayoutOrder = "Body", 2
-	body.AutomaticSize = Enum.AutomaticSize.Y
-	body.Size = UDim2.new(1, 0, 0, 0)
-	body.BackgroundTransparency = 1
-	body.Parent = frame
+	local body = makeFrame(frame, 2, 0, true)
+	addList(body, 9)
 
-	local bodyLayout = Instance.new("UIListLayout", body)
-	bodyLayout.SortOrder = Enum.SortOrder.LayoutOrder
-	bodyLayout.Padding = UDim.new(0, 9)
+	-- Status card
+	local statusCard = makeCard(body, 1)
+	addList(statusCard, 5)
 
-	-- ═══════════════ Status + Metrics card ═══════════════
-	local statusCard = Instance.new("Frame")
-	statusCard.LayoutOrder = 1
-	statusCard.AutomaticSize = Enum.AutomaticSize.Y
-	statusCard.Size = UDim2.new(1, 0, 0, 0)
-	statusCard.BackgroundColor3 = C.surface
-	statusCard.BorderSizePixel, statusCard.Parent = 0, body
-	Instance.new("UICorner", statusCard).CornerRadius = UDim.new(0, 10)
-	local sStroke = Instance.new("UIStroke", statusCard)
-	sStroke.Color, sStroke.Thickness, sStroke.Transparency = C.border, 1, 0.45
-
-	local sPad = Instance.new("UIPadding", statusCard)
-	sPad.PaddingTop, sPad.PaddingBottom = UDim.new(0, 8), UDim.new(0, 8)
-	sPad.PaddingLeft, sPad.PaddingRight = UDim.new(0, 10), UDim.new(0, 10)
-
-	local sLayout = Instance.new("UIListLayout", statusCard)
-	sLayout.SortOrder = Enum.SortOrder.LayoutOrder
-	sLayout.Padding = UDim.new(0, 5)
-
-	local statusLabel = Instance.new("TextLabel")
-	statusLabel.Name, statusLabel.LayoutOrder = "Status", 1
+	local statusLabel = makeLabel(statusCard, "Sẵn sàng", 12, C.text)
+	statusLabel.LayoutOrder = 1
 	statusLabel.AutomaticSize = Enum.AutomaticSize.Y
 	statusLabel.Size = UDim2.new(1, 0, 0, 0)
-	statusLabel.BackgroundTransparency = 1
-	statusLabel.Text = "Sẵn sàng"
-	statusLabel.TextColor3 = C.text
-	statusLabel.TextSize, statusLabel.Font = 12, Enum.Font.GothamMedium
-	statusLabel.TextXAlignment = Enum.TextXAlignment.Left
 	statusLabel.TextWrapped = true
-	statusLabel.Parent = statusCard
 
-	local metricsRow = Instance.new("Frame")
-	metricsRow.LayoutOrder = 2
-	metricsRow.BackgroundTransparency = 1
-	metricsRow.Size = UDim2.new(1, 0, 0, 16)
-	metricsRow.Parent = statusCard
+	local metricsRow = makeFrame(statusCard, 2, 16)
+	local cycleLbl = makeLabel(metricsRow, "Vòng: #0", 11, C.muted)
+	cycleLbl.Size = UDim2.fromScale(0.5, 1)
+	local boughtLbl = makeLabel(metricsRow, "Đã mua: 0", 11, C.muted, Enum.TextXAlignment.Right)
+	boughtLbl.Size, boughtLbl.Position = UDim2.fromScale(0.5, 1), UDim2.fromScale(0.5, 0)
 
-	local cycleLbl = Instance.new("TextLabel")
-	cycleLbl.Size = UDim2.new(0.5, 0, 1, 0)
-	cycleLbl.BackgroundTransparency = 1
-	cycleLbl.Text = "Vòng: #0"
-	cycleLbl.TextColor3 = C.muted
-	cycleLbl.TextSize, cycleLbl.Font = 11, Enum.Font.GothamMedium
-	cycleLbl.TextXAlignment = Enum.TextXAlignment.Left
-	cycleLbl.Parent = metricsRow
+	-- Chọn crate
+	local itemBox = makeCard(body, 2)
+	local itemLayout = addList(itemBox, 7)
+	local topBar = makeFrame(itemBox, 1, 22)
 
-	local boughtLbl = Instance.new("TextLabel")
-	boughtLbl.Size = UDim2.new(0.5, 0, 1, 0)
-	boughtLbl.Position = UDim2.fromScale(0.5, 0)
-	boughtLbl.BackgroundTransparency = 1
-	boughtLbl.Text = "Đã mua: 0"
-	boughtLbl.TextColor3 = C.muted
-	boughtLbl.TextSize, boughtLbl.Font = 11, Enum.Font.GothamMedium
-	boughtLbl.TextXAlignment = Enum.TextXAlignment.Right
-	boughtLbl.Parent = metricsRow
+	local itemHeader = makeLabel(topBar, "AUTO BUY", 11, C.muted)
+	itemHeader.Size = UDim2.fromScale(0.55, 1)
 
-	-- ═══════════════ Item selector card (có thu nhỏ/mở rộng) ═══════════════
-	local itemBox = Instance.new("Frame")
-	itemBox.Name, itemBox.LayoutOrder = "ItemSelector", 2
-	itemBox.AutomaticSize = Enum.AutomaticSize.Y
-	itemBox.Size = UDim2.new(1, 0, 0, 0)
-	itemBox.BackgroundColor3 = C.surface
-	itemBox.BorderSizePixel, itemBox.Parent = 0, body
-	Instance.new("UICorner", itemBox).CornerRadius = UDim.new(0, 10)
-	local iStroke = Instance.new("UIStroke", itemBox)
-	iStroke.Color, iStroke.Thickness, iStroke.Transparency = C.border, 1, 0.45
+	local toggleAllBtn = makeButton(topBar, "Tất cả", 10)
+	toggleAllBtn.Size, toggleAllBtn.Position = UDim2.new(0.28, -3, 1, 0), UDim2.fromScale(0.55, 0)
 
-	local itemPad = Instance.new("UIPadding", itemBox)
-	itemPad.PaddingTop, itemPad.PaddingBottom = UDim.new(0, 8), UDim.new(0, 9)
-	itemPad.PaddingLeft, itemPad.PaddingRight = UDim.new(0, 10), UDim.new(0, 10)
+	local itemMinBtn = makeButton(topBar, "−", 14)
+	itemMinBtn.Size, itemMinBtn.Position = UDim2.new(0.17, -3, 1, 0), UDim2.fromScale(0.83, 0)
 
-	local itemLayout = Instance.new("UIListLayout", itemBox)
-	itemLayout.SortOrder = Enum.SortOrder.LayoutOrder
-	itemLayout.Padding = UDim.new(0, 7)
-
-	-- Header hàng chọn item
-	local topBar = Instance.new("Frame")
-	topBar.LayoutOrder = 1
-	topBar.BackgroundTransparency = 1
-	topBar.Size = UDim2.new(1, 0, 0, 22)
-	topBar.Parent = itemBox
-
-	local itemHeader = Instance.new("TextLabel")
-	itemHeader.Size = UDim2.new(0.55, 0, 1, 0)
-	itemHeader.BackgroundTransparency = 1
-	itemHeader.Text = "AUTO BUY ITEMS"
-	itemHeader.TextColor3 = C.muted
-	itemHeader.TextSize, itemHeader.Font = 11, Enum.Font.GothamBold
-	itemHeader.TextXAlignment = Enum.TextXAlignment.Left
-	itemHeader.Parent = topBar
-
-	local toggleAllBtn = Instance.new("TextButton")
-	toggleAllBtn.Size = UDim2.new(0.28, -3, 1, 0)
-	toggleAllBtn.Position = UDim2.fromScale(0.55, 0)
-	toggleAllBtn.BackgroundColor3 = C.surfaceAlt
-	toggleAllBtn.Text = "Tất cả"
-	toggleAllBtn.TextColor3 = C.text
-	toggleAllBtn.TextSize, toggleAllBtn.Font = 10, Enum.Font.GothamBold
-	toggleAllBtn.BorderSizePixel, toggleAllBtn.Parent = 0, topBar
-	Instance.new("UICorner", toggleAllBtn).CornerRadius = UDim.new(0, 5)
-	local toggleAllStroke = Instance.new("UIStroke", toggleAllBtn)
-	toggleAllStroke.Color, toggleAllStroke.Thickness, toggleAllStroke.Transparency = C.border, 1, 0.55
-
-	local itemMinBtn = Instance.new("TextButton")
-	itemMinBtn.Size = UDim2.new(0.17, -3, 1, 0)
-	itemMinBtn.Position = UDim2.fromScale(0.83, 0)
-	itemMinBtn.BackgroundColor3 = C.surfaceAlt
-	itemMinBtn.Text = "−"
-	itemMinBtn.TextColor3 = C.text
-	itemMinBtn.TextSize, itemMinBtn.Font = 14, Enum.Font.GothamBold
-	itemMinBtn.BorderSizePixel, itemMinBtn.Parent = 0, topBar
-	Instance.new("UICorner", itemMinBtn).CornerRadius = UDim.new(0, 5)
-	local itemMinStroke = Instance.new("UIStroke", itemMinBtn)
-	itemMinStroke.Color, itemMinStroke.Thickness, itemMinStroke.Transparency = C.border, 1, 0.55
-
-	local grid = Instance.new("Frame")
+	local grid = Instance.new("ScrollingFrame")
 	grid.LayoutOrder = 2
-	grid.AutomaticSize = Enum.AutomaticSize.Y
-	grid.Size = UDim2.new(1, 0, 0, 0)
+	grid.Size = UDim2.new(1, 0, 0, 30)
 	grid.BackgroundTransparency = 1
+	grid.BorderSizePixel = 0
+	grid.ScrollBarThickness = 4
+	grid.CanvasSize = UDim2.new()
+	grid.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	grid.ScrollingDirection = Enum.ScrollingDirection.Y
 	grid.Parent = itemBox
+	addPadding(grid, 1, 1, 4)
 
 	local uigrid = Instance.new("UIGridLayout", grid)
 	uigrid.CellSize = UDim2.new(0.333, -5, 0, 28)
 	uigrid.CellPadding = UDim2.fromOffset(6, 6)
 	uigrid.SortOrder = Enum.SortOrder.LayoutOrder
 
-	local itemsExpanded = true
-	local function refreshItemMinBtn()
-		itemMinBtn.Text = itemsExpanded and "−" or "+"
-		itemMinStroke.Color = itemsExpanded and C.border or C.borderHi
-		itemMinStroke.Transparency = itemsExpanded and 0.55 or 0.25
-		grid.Visible = itemsExpanded
-		itemLayout.Padding = itemsExpanded and UDim.new(0, 7) or UDim.new(0, 0)
-	end
 	itemMinBtn.MouseButton1Click:Connect(function()
-		itemsExpanded = not itemsExpanded
-		refreshItemMinBtn()
+		grid.Visible = not grid.Visible
+		itemMinBtn.Text = grid.Visible and "−" or "+"
+		itemLayout.Padding = UDim.new(0, grid.Visible and 7 or 0)
 	end)
-	refreshItemMinBtn()
 
 	local itemButtons: { [string]: { btn: TextButton, stroke: UIStroke } } = {}
 	local function refreshItemButtons()
-		for _, name in ipairs(BUY_ITEMS) do
-			local entry = itemButtons[name]
-			if entry then
-				local on = selectedItems[name] == true
-				entry.btn.BackgroundColor3 = on and C.emeraldBg or C.surfaceAlt
-				entry.btn.TextColor3 = on and Color3.fromRGB(167, 243, 208) or C.muted
-				entry.stroke.Color = on and C.emerald or C.border
-				entry.stroke.Transparency = on and 0.25 or 0.65
-			end
+		for name, entry in pairs(itemButtons) do
+			local on = selectedItems[name] == true
+			entry.btn.BackgroundColor3 = on and C.emeraldBg or C.surfaceAlt
+			entry.btn.TextColor3 = on and Color3.fromRGB(167, 243, 208) or C.muted
+			entry.stroke.Color = on and C.emerald or C.border
+			entry.stroke.Transparency = on and 0.25 or 0.65
 		end
 	end
 
-	for idx, name in ipairs(BUY_ITEMS) do
-		local b = Instance.new("TextButton")
-		b.LayoutOrder = idx
-		b.Text = name
-		b.TextSize, b.Font = 11, Enum.Font.GothamBold
-		b.BorderSizePixel, b.Parent = 0, grid
-		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 7)
-		local st = Instance.new("UIStroke", b)
-		st.Thickness = 1
-		b.MouseButton1Click:Connect(function()
-			selectedItems[name] = not selectedItems[name]
-			lastObservedStock[name] = nil
-			refreshItemButtons()
-		end)
-		itemButtons[name] = { btn = b, stroke = st }
+	local function rebuildItemButtons()
+		for _, entry in pairs(itemButtons) do entry.btn:Destroy() end
+		table.clear(itemButtons)
+
+		for idx, name in ipairs(BUY_ITEMS) do
+			local b = makeButton(grid, name, 11)
+			b.LayoutOrder = idx
+			b.TextTruncate = Enum.TextTruncate.AtEnd
+			local st = addStroke(b, C.border, 0.65)
+			b.MouseButton1Click:Connect(function()
+				selectedItems[name] = not selectedItems[name]
+				lastObservedStock[name] = nil
+				refreshItemButtons()
+			end)
+			itemButtons[name] = { btn = b, stroke = st }
+		end
+
+		local rows = math.max(1, math.ceil(#BUY_ITEMS / 3))
+		grid.Size = UDim2.new(1, 0, 0, math.min(rows, 5) * 34 - 4)
+		itemHeader.Text = "AUTO BUY (" .. #BUY_ITEMS .. ")"
+		refreshItemButtons()
 	end
-	refreshItemButtons()
+
+	syncShopItems()
+	rebuildItemButtons()
 
 	toggleAllBtn.MouseButton1Click:Connect(function()
 		local allOn = true
@@ -807,49 +683,28 @@ local function createUi()
 		refreshItemButtons()
 	end)
 
-	-- ═══════════════ Action buttons ═══════════════
-	local function makeBtn(order, minH, ts, radius)
-		local b = Instance.new("TextButton")
+	-- Nút hành động
+	local function makeAction(order, height, size)
+		local b = makeButton(body, "", size)
 		b.LayoutOrder = order
-		b.AutomaticSize = Enum.AutomaticSize.Y
-		b.Size = UDim2.new(1, 0, 0, minH)
-		b.TextSize, b.Font = ts, Enum.Font.GothamBold
-		b.TextWrapped = true
-		b.BorderSizePixel, b.Parent = 0, body
-		Instance.new("UICorner", b).CornerRadius = UDim.new(0, radius)
-		local st = Instance.new("UIStroke", b)
-		st.Thickness, st.Transparency = 1, 0.45
-		local bPad = Instance.new("UIPadding", b)
-		bPad.PaddingLeft, bPad.PaddingRight = UDim.new(0, 10), UDim.new(0, 10)
-		bPad.PaddingTop, bPad.PaddingBottom = UDim.new(0, 5), UDim.new(0, 5)
-		return b, st
+		b.Size = UDim2.new(1, 0, 0, height)
+		return b, addStroke(b, C.border, 0.45)
 	end
 
-	local buyLoopBtn, buyLoopStroke = makeBtn(3, 34, 12, 9)
-	local buyOnceBtn, buyOnceStroke = makeBtn(4, 32, 11, 9)
-	local actionBtn, actionStroke = makeBtn(5, 46, 14, 10)
-
-	buyOnceBtn.BackgroundColor3 = C.surfaceAlt
-	buyOnceBtn.TextColor3 = C.text
+	local buyLoopBtn, buyLoopStroke = makeAction(3, 34, 12)
+	local buyOnceBtn = makeAction(4, 32, 11)
+	local actionBtn, actionStroke = makeAction(5, 46, 14)
 	buyOnceBtn.Text = "Mua 1 lượt ngay"
-	buyOnceStroke.Color = C.borderHi
-	buyOnceStroke.Transparency = 0.55
 
 	local function refreshMetrics()
-		cycleLbl.Text = "Vòng: #" .. tostring(currentCycleSession)
-		boughtLbl.Text = "Đã mua: " .. tostring(totalBoughtSession)
+		cycleLbl.Text = "Vòng: #" .. currentCycleSession
+		boughtLbl.Text = "Đã mua: " .. totalBoughtSession
 	end
 
 	local function setStatus(t, c)
 		statusLabel.Text = t
 		statusLabel.TextColor3 = c or C.text
-		if isRunning then
-			dot.BackgroundColor3 = C.accent
-		elseif autoBuyLoopEnabled then
-			dot.BackgroundColor3 = C.violet
-		else
-			dot.BackgroundColor3 = C.emerald
-		end
+		dot.BackgroundColor3 = isRunning and C.accent or (autoBuyLoopEnabled and C.violet or C.emerald)
 		refreshMetrics()
 	end
 
@@ -863,19 +718,15 @@ local function createUi()
 	local function setButtonRunning(r)
 		actionBtn.Text = r and "DỪNG CHẠY" or ("BẮT ĐẦU CHẠY (Lặp " .. loopDelay .. "s)")
 		actionBtn.BackgroundColor3 = r and C.danger or C.accent
-		actionBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 		actionStroke.Color = r and Color3.fromRGB(252, 165, 165) or C.borderHi
-		actionStroke.Transparency = 0.25
 		dot.BackgroundColor3 = r and C.accent or (autoBuyLoopEnabled and C.violet or C.emerald)
 	end
 
 	refreshBuyLoopBtn(); setButtonRunning(false); refreshMetrics()
 
-	local minimized = false
 	minBtn.MouseButton1Click:Connect(function()
-		minimized = not minimized
-		body.Visible = not minimized
-		minBtn.Text = minimized and "+" or "−"
+		body.Visible = not body.Visible
+		minBtn.Text = body.Visible and "−" or "+"
 	end)
 
 	local function startAutoBuyLoop()
@@ -902,45 +753,39 @@ local function createUi()
 
 	local function runOnce(token: number, cycle: number)
 		currentCycleSession = cycle
+		local prefix = "Vòng #" .. cycle .. " · "
 		if autoBuyEachCycle then
-			local count = buySelectedItems("cycle-" .. cycle, autoBuyToken, function(msg, col)
-				setStatus("Vòng #" .. cycle .. " · " .. msg, col)
-			end)
-			print(string.format("[AutoBuy] Vòng #%d mua %d lần", cycle, count))
+			buySelectedItems("cycle-" .. cycle, autoBuyToken, function(msg, col) setStatus(prefix .. msg, col) end)
 		end
 
-		setStatus("Vòng #" .. cycle .. " · TP & đi bộ...", Color3.fromRGB(125, 211, 252))
-		tpToPosition(TARGET_POS); walkToPosition(WALK_POS, 4)
-		if token ~= runToken then return false end
+		setStatus(prefix .. "Vào FloorElevator...", Color3.fromRGB(125, 211, 252))
+		if not approachElevator(token) then
+			if token == runToken then setStatus(prefix .. "Không vào được FloorElevator", C.danger) end
+			return false
+		end
 
-		setStatus("Vòng #" .. cycle .. " · Lặp Prompt mở Fight...", C.warn)
+		setStatus(prefix .. "Lặp Prompt mở Fight...", C.warn)
 		local fightGui = firePromptUntilFight(100, promptTimeout, token, promptRetryInterval, function(a)
-			setStatus("Vòng #" .. cycle .. " · Prompt #" .. a .. "...", C.warn)
+			setStatus(prefix .. "Prompt #" .. a .. "...", C.warn)
 		end)
 		if token ~= runToken then return false end
-		if not fightGui then setStatus("Vòng #" .. cycle .. " · Không mở được Fight", C.danger); return false end
+		if not fightGui then setStatus(prefix .. "Không mở được Fight", C.danger); return false end
 
 		if not waitInterruptible(0.25, token) then return false end
 		clickScale(1850, 475); task.wait(0.15); clickScale(1850, 475); clickScale(1850, 475); task.wait(0.15); clickScale(1850, 475)
 
 		local resultGui = fightGui:FindFirstChild("Result")
 		if not (resultGui and resultGui:IsA("GuiObject")) then
-			warn("Không tìm thấy Result trong Fight"); setStatus("Vòng #" .. cycle .. " · Không thấy Result", C.danger); return false
+			setStatus(prefix .. "Không thấy Result", C.danger); return false
 		end
 
-		setStatus("Vòng #" .. cycle .. " · Đợi Result...", C.warn)
-		if not waitForResultVisible(resultGui, 120, token) then setStatus("Vòng #" .. cycle .. " · Hết giờ Result", C.danger); return false end
-		if token ~= runToken then return false end
+		setStatus(prefix .. "Đợi Result...", C.warn)
+		if not waitForResultVisible(resultGui, 120, token) then setStatus(prefix .. "Hết giờ Result", C.danger); return false end
 
-		setStatus("Vòng #" .. cycle .. " · Spam Continue...", Color3.fromRGB(251, 191, 36))
-		if not spamContinueUntilResultGone(resultGui, token, 40) then setStatus("Vòng #" .. cycle .. " · Result chưa tắt", C.danger); return false end
-		if token ~= runToken then return false end
+		setStatus(prefix .. "Spam Continue...", Color3.fromRGB(251, 191, 36))
+		if not spamContinueUntilResultGone(resultGui, token, 40) then setStatus(prefix .. "Result chưa tắt", C.danger); return false end
 
-		setStatus("Vòng #" .. cycle .. " · Đợi Tower Touch...", C.warn)
-		touchNearestTouchInterest(150, 20, token)
-		if token ~= runToken then return false end
-
-		setStatus("Vòng #" .. cycle .. " · Hoàn tất", Color3.fromRGB(110, 231, 183))
+		setStatus(prefix .. "Hoàn tất", Color3.fromRGB(110, 231, 183))
 		return true
 	end
 
@@ -973,9 +818,7 @@ local function createUi()
 	buyOnceBtn.MouseButton1Click:Connect(function()
 		table.clear(lastObservedStock)
 		task.spawn(function()
-			local count = buySelectedItems("manual-once", autoBuyToken, function(msg, col)
-				setStatus(msg, col)
-			end)
+			local count = buySelectedItems("manual-once", autoBuyToken, setStatus)
 			setStatus("Mua 1 lượt xong: +" .. count, Color3.fromRGB(167, 243, 208))
 		end)
 	end)
@@ -992,6 +835,64 @@ local function createUi()
 		autoBuyLoopEnabled = false
 		isRunning = false
 		screenGui:Destroy()
+	end)
+
+	-- Tự cập nhật khi Shop load trễ hoặc đổi crate
+	task.spawn(function()
+		while screenGui.Parent do
+			task.wait(2)
+			if screenGui.Parent and syncShopItems() then
+				rebuildItemButtons()
+			end
+		end
+	end)
+
+	-- Nút tròn ẩn/hiện menu (kéo để di chuyển)
+	local toggleBtn = Instance.new("ImageButton")
+	toggleBtn.Name = "MenuToggle"
+	toggleBtn.Size = UDim2.fromOffset(52, 52)
+	toggleBtn.Position = UDim2.new(0, 16, 0.5, -26)
+	toggleBtn.BackgroundColor3 = C.bg
+	toggleBtn.BorderSizePixel = 0
+	toggleBtn.AutoButtonColor = false
+	toggleBtn.Image = "rbxassetid://123420848310049"
+	toggleBtn.ScaleType = Enum.ScaleType.Crop
+	toggleBtn.ZIndex = 10
+	toggleBtn.Parent = screenGui
+	corner(toggleBtn, 26)
+	addStroke(toggleBtn, C.borderHi, 0.2).Thickness = 2
+
+	local pressInput, pressStart, btnStart, moved = nil, nil, nil, false
+	toggleBtn.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			pressInput, pressStart, btnStart, moved = input, input.Position, toggleBtn.Position, false
+		end
+	end)
+
+	local moveConn = UserInputService.InputChanged:Connect(function(input)
+		if not pressInput then return end
+		local isMouse = pressInput.UserInputType == Enum.UserInputType.MouseButton1
+			and input.UserInputType == Enum.UserInputType.MouseMovement
+		if not (isMouse or input == pressInput) then return end
+		local delta = input.Position - pressStart
+		if delta.Magnitude > 6 then moved = true end -- quá 6px tính là kéo
+		if moved then
+			toggleBtn.Position = UDim2.new(btnStart.X.Scale, btnStart.X.Offset + delta.X, btnStart.Y.Scale, btnStart.Y.Offset + delta.Y)
+		end
+	end)
+
+	local endConn = UserInputService.InputEnded:Connect(function(input)
+		if not pressInput then return end
+		if input == pressInput or (input.UserInputType == Enum.UserInputType.MouseButton1
+			and pressInput.UserInputType == Enum.UserInputType.MouseButton1) then
+			pressInput = nil
+			if not moved then frame.Visible = not frame.Visible end
+		end
+	end)
+
+	screenGui.Destroying:Connect(function()
+		moveConn:Disconnect()
+		endConn:Disconnect()
 	end)
 
 	if autoBuyLoopEnabled then
