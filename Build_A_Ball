@@ -10,7 +10,7 @@ local TweenService = game:GetService("TweenService")
 -- Cấu hình vào thang máy
 local APPROACH_DISTANCE = 10                 -- TP cách FloorElevator bao nhiêu studs
 local APPROACH_DIR = Vector3.new(0, 0, 1)    -- phía đứng so với thang máy
-local TWEEN_SPEED = 50                   -- studs/giây, càng nhỏ càng chậm
+local TWEEN_SPEED = 5                        -- studs/giây, càng nhỏ càng chậm
 local ELEVATOR_GAP = 6                 -- TP cách mép thang máy bao nhiêu stud
 local ELEVATOR_DIR: Vector3? = nil     -- hướng cửa, ví dụ Vector3.new(0, 0, 1); nil = tự đoán
 
@@ -182,7 +182,6 @@ local function buyItemUntilStockReturns(itemName: string, reason: string?, token
 
 		local ok, err = pcall(function() actRemote:FireServer("buy", itemName) end)
 		if not ok then
-			warn(string.format("[AutoBuy] Lỗi FireServer '%s': %s", itemName, tostring(err)))
 			break
 		end
 		task.wait(buyDelay)
@@ -202,12 +201,10 @@ local function buyItemUntilStockReturns(itemName: string, reason: string?, token
 			bought += 1
 			totalBoughtSession += 1
 			lastObservedStock[itemName] = nil
-			print(string.format("[AutoBuy] đã mua '%s' (còn x%d)", itemName, after))
 		else
 			failed += 1
 			if failed >= maxNoChangeAttempts then
 				lastObservedStock[itemName] = tostring(before)
-				warn(string.format("[AutoBuy] '%s': thử %d lần mà stock không giảm", itemName, failed))
 				break
 			end
 		end
@@ -510,8 +507,8 @@ local function createUi()
 
 	local frame = Instance.new("Frame")
 	frame.AutomaticSize = Enum.AutomaticSize.Y
-	frame.Size = UDim2.fromOffset(316, 0)
-	frame.Position = UDim2.new(0.5, -158, 0.13, 0)
+	frame.Size = UDim2.fromOffset(386, 0)
+	frame.Position = UDim2.new(0.5, -193, 0.13, 0)
 	frame.BackgroundColor3 = C.bg
 	frame.BorderSizePixel, frame.Active, frame.Parent = 0, true, screenGui
 	corner(frame, 14)
@@ -724,10 +721,6 @@ local function createUi()
 
 	refreshBuyLoopBtn(); setButtonRunning(false); refreshMetrics()
 
-	minBtn.MouseButton1Click:Connect(function()
-		body.Visible = not body.Visible
-		minBtn.Text = body.Visible and "−" or "+"
-	end)
 
 	local function startAutoBuyLoop()
 		autoBuyToken += 1
@@ -894,6 +887,65 @@ local function createUi()
 		moveConn:Disconnect()
 		endConn:Disconnect()
 	end)
+
+	-- ═══════════════ Tabs ═══════════════
+	local TP_LOCATIONS = {
+		{ name = "Đảo Cursed Island", pos = Vector3.new(2425.110107421875, 99.99801635742188, -170.00619506835938) },
+		{ name = "Sword Master Island", pos = Vector3.new(3602.75390625, 332.9973449707031, -3191.777587890625) },
+	}
+
+	-- Hàng nội dung: trang bên trái, cột tab bên trái
+	local contentRow = makeFrame(frame, 2, 0, true)
+	local tabBar = makeFrame(contentRow, 1, 62)
+	tabBar.Size, tabBar.Position = UDim2.fromOffset(62, 62), UDim2.fromOffset(0, 0)
+	local mainTabBtn = makeButton(tabBar, "Chính", 12)
+	mainTabBtn.Size = UDim2.new(1, 0, 0, 28)
+	local tpTabBtn = makeButton(tabBar, "TP", 12)
+	tpTabBtn.Size, tpTabBtn.Position = UDim2.new(1, 0, 0, 28), UDim2.fromOffset(0, 34)
+
+	body.Parent = contentRow
+	body.Size, body.Position = UDim2.new(1, -70, 0, 0), UDim2.fromOffset(70, 0)
+	local tpPage = makeFrame(contentRow, 2, 0, true)
+	tpPage.Size, tpPage.Position = UDim2.new(1, -70, 0, 0), UDim2.fromOffset(70, 0)
+	addList(tpPage, 9)
+
+	local currentTab, minimized = "main", false
+	local function updatePages()
+		contentRow.Visible = not minimized
+		body.Visible = not minimized and currentTab == "main"
+		tpPage.Visible = not minimized and currentTab == "tp"
+		mainTabBtn.BackgroundColor3 = currentTab == "main" and C.accent or C.surfaceAlt
+		tpTabBtn.BackgroundColor3 = currentTab == "tp" and C.accent or C.surfaceAlt
+		minBtn.Text = minimized and "+" or "−"
+	end
+	mainTabBtn.MouseButton1Click:Connect(function() currentTab = "main"; updatePages() end)
+	tpTabBtn.MouseButton1Click:Connect(function() currentTab = "tp"; updatePages() end)
+	minBtn.MouseButton1Click:Connect(function() minimized = not minimized; updatePages() end)
+	updatePages()
+
+	local function teleportTo(location)
+		-- dừng auto fight, nếu không nó sẽ kéo nhân vật về lại
+		if isRunning then
+			runToken += 1; isRunning = false; setButtonRunning(false); setStatus("Đã dừng để TP", C.warn)
+			task.wait(0.1)
+		end
+		local char = player.Character
+		local root = getRoot()
+		if not (char and root) then return end
+		root.AssemblyLinearVelocity, root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+		root.Anchored = true -- giữ lại 1s cho map kịp load
+		char:PivotTo(CFrame.new(location.pos + Vector3.new(0, 3, 0)))
+		task.wait(1)
+		if root.Parent then root.Anchored = false end
+	end
+
+	for i, location in ipairs(TP_LOCATIONS) do
+		local b = makeButton(tpPage, location.name, 13)
+		b.LayoutOrder = i
+		b.Size = UDim2.new(1, 0, 0, 38)
+		addStroke(b, C.borderHi, 0.5)
+		b.MouseButton1Click:Connect(function() teleportTo(location) end)
+	end
 
 	if autoBuyLoopEnabled then
 		startAutoBuyLoop()
