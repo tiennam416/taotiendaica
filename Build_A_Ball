@@ -10,7 +10,7 @@ local TweenService = game:GetService("TweenService")
 -- Cấu hình vào thang máy
 local APPROACH_DISTANCE = 10                 -- TP cách FloorElevator bao nhiêu studs
 local APPROACH_DIR = Vector3.new(0, 0, 1)    -- phía đứng so với thang máy
-local TWEEN_SPEED = 5                        -- studs/giây, càng nhỏ càng chậm
+local TWEEN_SPEED = 50                        -- studs/giây, càng nhỏ càng chậm
 local ELEVATOR_GAP = 6                 -- TP cách mép thang máy bao nhiêu stud
 local ELEVATOR_DIR: Vector3? = nil     -- hướng cửa, ví dụ Vector3.new(0, 0, 1); nil = tự đoán
 
